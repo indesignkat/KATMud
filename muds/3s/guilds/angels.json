@@ -6,7 +6,9 @@
     "Attack: 'kill first' - self-targets ONE mob (the first), so Hunt fights one at a time. Alt 'kill all' attacks every mob in the room at once (they all aggro you - riskier for solo hunting). Angels can self-target, unlike most 3s guilds which need an explicit target."
   ],
   "login_commands": [],
-  "aliases": {},
+  "aliases": {
+    "showall": "show halo;show wings;show radiance;show retribution;show prowess;show perseverance"
+  },
   "triggers": [],
   "gags": [],
   "keys": {},

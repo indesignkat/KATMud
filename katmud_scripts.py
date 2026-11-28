@@ -39,6 +39,11 @@ PORTAL_LIFETIME = 120          # assume the portal gone after this long
 PSUMMON_FRESH_PCT = 90         # rule 1: enemy above this = worth it
 PSUMMON_LONG_PCT = 40          # rule 2: long fight, enemy above this
 ROUNDS_STALE_SECS = 10         # a frozen round counter = no fight (~5 rounds)
+ROUND_SECS = 2.0               # one 3s combat round
+# Once a portal has been TIMED (portal_secs - its length depends on guild
+# level and skills, so it is measured, never assumed): only cast when the
+# fight looks set to last at least this share of a portal.
+PSUMMON_MIN_SHARE = 0.5
 
 # P:5/8 style readout: 5 psummon uses left of 8 this reset. Parsed
 # from ANY output line it appears in (hpbar, score, etc.).
@@ -56,11 +61,13 @@ def _portal_guild(client):
 def _portal_open(client):
     client.vars["portals_active"] = 1
     client.vars["_portals_t"] = time.time()
+    client.vars["_portal_room"] = getattr(client, "room_vnum", None)
 
 
 def _portal_closed(client):
     client.vars["portals_active"] = 0
     client.vars["portal_count"] = 0
+    client.vars.pop("_portal_out_t", None)   # never time an abandoned one
 
 
 def _psdebug(client, msg):
@@ -88,6 +95,11 @@ def _portal_active(client):
     leave (different text, left the room, log scrolled), stop
     believing in a ghost portal after PORTAL_LIFETIME seconds."""
     if not client.vars.get("portals_active", 0):
+        return False
+    # GAME FACT: the portal is destroyed the moment you
+    # leave its room - so one opened elsewhere must not block a cast here.
+    if client.vars.get("_portal_room") != getattr(client, "room_vnum", None):
+        _portal_closed(client)
         return False
     if time.time() - client.vars.get("_portals_t", 0) > PORTAL_LIFETIME:
         _portal_closed(client)
@@ -239,6 +251,7 @@ def _fight_stopped(client):
         # a movement, so it must not be counted as one.
         client.vars["_ticks_enemy"] = enemy
         client.vars["_ticks"] = 0
+        client.vars.pop("_cond_start", None)
         client.vars["_rounds_seen"] = client.rounds
         client.vars["_rounds_t"] = 0.0
     seen = client.vars.get("_rounds_seen")
@@ -258,6 +271,19 @@ def _fight_stopped(client):
     return False
 
 
+def on_combat_start(client):
+    """Party mode: ONE psummon as each fight starts, none after. In a party
+    you are often not tanking, so nothing hits you, no Char.Vitals arrives
+    and on_vitals never runs - this fires off the client's in_combat
+    transition instead. Not during a manual speedwalk, so sprinting past an
+    aggro mob does not spend a use."""
+    if not (_portal_guild(client) and client.party_on()):
+        return
+    if client._combat_mid_sprint() or _portal_active(client):
+        return
+    _try_psummon(client, "party mode, fight started")
+
+
 def on_vitals(client, v):
     _try_evoke_age(client)
 
@@ -265,6 +291,8 @@ def on_vitals(client, v):
         return                            # not a 3s bladesinger: no portals
     if not client.in_combat:
         return
+    if getattr(client, "party_on", lambda: False)():
+        return                            # party: on_combat_start's one only
     if _fight_stopped(client):
         return
     active = _portal_active(client)
@@ -282,6 +310,29 @@ def on_vitals(client, v):
                      f"portal={'open' if active else 'closed'} "
                      f"copies={client.vars.get('portal_count', 0)} "
                      f"uses={client.vars.get('psummon_left', '?')}")
+    # Where this enemy's health stood when we first looked, so a mob that
+    # arrived pre-damaged does not inflate the kill rate below.
+    # Paired with the tick it was read on: the fight's very first packet
+    # never gets this far (_fight_stopped holds it as a first sight).
+    start, tick0 = client.vars.setdefault("_cond_start", (cond, ticks))
+    secs = client.vars.get("portal_secs")
+    if secs:
+        # A portal has been timed this session, so judge the cast on the
+        # fight itself: is enough of it LEFT to be worth a use? Kill rate
+        # is health lost per round WATCHED; the 5-round minimum stays (it
+        # is what keeps a mob merely run past from ever qualifying).
+        lost = start - cond
+        left = cond * (ticks - tick0) / lost if lost > 0 else float("inf")
+        need = PSUMMON_MIN_SHARE * secs / ROUND_SECS
+        if ticks >= 5 and not active:
+            if left >= need:
+                _try_psummon(client, f"{ticks} rounds fought, enemy at "
+                                     f"{cond}%, ~{left:.0f} rounds left")
+            else:
+                _psdebug(client, f"blocked: ~{left:.0f} rounds left, "
+                                 f"need {need:.0f}")
+        return
+    # No portal timed yet: the fixed rules get the first one up.
     # Rule 1: round 5+, enemy barely hurt, no portal open -> summon.
     if (ticks >= 5 and not active
             and cond > PSUMMON_FRESH_PCT):
@@ -490,12 +541,19 @@ def on_line(client, text):
     # One portal at a time. Arrivals/departures of the copies bracket
     # its life; the denial line corrects an optimistic guess.
     if PORTAL_OUT in text:
+        if not client.vars.get("portal_count", 0):
+            client.vars["_portal_out_t"] = time.time()   # first copy out
         client.vars["portal_count"] = client.vars.get("portal_count", 0) + 1
         _portal_open(client)
     elif PORTAL_BACK in text:
         n = client.vars.get("portal_count", 0) - 1
         client.vars["portal_count"] = max(0, n)
         if client.vars["portal_count"] == 0:
+            # Time the portal we just watched from first copy out to last
+            # copy back: that is this character's duration.
+            out_t = client.vars.pop("_portal_out_t", None)
+            if out_t and n == 0:
+                client.vars["portal_secs"] = time.time() - out_t
             _portal_closed(client)
             client.write_local("[portal closed]", "#aa88cc")
     elif PORTAL_DENIED in text:

@@ -5,7 +5,12 @@
   ],
   "login_commands": [],
   "aliases": {},
-  "triggers": [],
+  "triggers": [
+    {
+      "pattern": "You need not meditate further, type 'stopmed' to stop.",
+      "command": "stopmed"
+    }
+  ],
   "gags": [],
   "keys": {},
   "mip": {},

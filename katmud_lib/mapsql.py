@@ -155,6 +155,9 @@ REVERSE_DIRS = {"n": "s", "s": "n", "e": "w", "w": "e",
 GRID_DIRS = {"n": (0, -1), "s": (0, 1), "e": (1, 0), "w": (-1, 0),
              "ne": (1, -1), "nw": (-1, -1), "se": (1, 1), "sw": (-1, 1)}
 
+# areas.author of an area made by `Mapoverland` (see MapDB.name_overland).
+OVERLAND_AUTHOR = "overland"
+
 
 class MapDB:
     """Owns one SQLite connection for a single mud's map.
@@ -344,10 +347,11 @@ class MapDB:
         self.conn.commit()
 
     # --------------------------------------------------- pathfinding (6)
-    def _usable_edges(self, u):
+    def _usable_edges(self, u, blocked=None):
         """(neighbour_vnum, edge) pairs usable from room u for routing:
         charted non-timed exits, plus the synthetic reverse of any special
-        exit whose return_command can bring us back from its far side."""
+        exit whose return_command can bring us back from its far side.
+        `blocked`: (from_vnum, direction) edges never to take (Explore fence)."""
         cands = []
         for row in self.conn.execute(
                 "SELECT * FROM exits WHERE from_vnum=? "
@@ -361,9 +365,12 @@ class MapDB:
                                               row["direction"]),
                 "command": row["return_command"],
                 "setup_command": None}))
+        if blocked:
+            cands = [(v, e) for v, e in cands
+                     if (u, e["direction"]) not in blocked]
         return cands
 
-    def find_path(self, src, dst):
+    def find_path(self, src, dst, blocked=None):
         """Dijkstra over charted, non-timed exits (to_vnum set,
         wait_seconds == 0). Unit step cost - among usable exits, fewest
         steps wins. Returns the ordered list of exit rows to traverse,
@@ -382,7 +389,7 @@ class MapDB:
             seen.add(u)
             if u == dst:
                 break
-            for v, edge in self._usable_edges(u):
+            for v, edge in self._usable_edges(u, blocked):
                 nd = d + 1
                 if nd < dist.get(v, 1 << 30):
                     dist[v] = nd
@@ -392,7 +399,7 @@ class MapDB:
             return None
         return self.reconstruct_path(prev, src, dst)
 
-    def paths_from(self, src):
+    def paths_from(self, src, blocked=None):
         """Single-source shortest-path TREE from `src` over usable edges, in
         ONE pass (Dijkstra, unit cost). Returns (dist, prev): dist[v] = hop
         count, prev[v] = (u, edge). Reconstruct any route with
@@ -409,7 +416,7 @@ class MapDB:
             if u in seen:
                 continue
             seen.add(u)
-            for v, edge in self._usable_edges(u):
+            for v, edge in self._usable_edges(u, blocked):
                 nd = d + 1
                 if nd < dist.get(v, 1 << 30):
                     dist[v] = nd
@@ -464,6 +471,68 @@ class MapDB:
                           (area_id, vnum))
         self.conn.commit()
 
+    # ------------------------------------------------- named overlands
+    # The 3s Science/Fantasy overlands rate area-less ("Caution is Advised"),
+    # so they land as area_id NULL - and so do the realm hubs (Center of Town,
+    # Wayhaven, Eastwick...). Over COMPASS exits only, each overland is its own
+    # NULL component (the hubs hang off portal/enter/leave), so `Mapoverland`
+    # floods that component into an area of its own, marked by this author.
+    def is_overland_area(self, area_id):
+        if area_id is None:
+            return False
+        row = self.conn.execute("SELECT author FROM areas WHERE area_id=?",
+                                (area_id,)).fetchone()
+        return row is not None and row["author"] == OVERLAND_AUTHOR
+
+    def compass_neighbours(self, vnum):
+        """Charted rooms linked to `vnum` by a compass exit, either way."""
+        rows = self.conn.execute(
+            "SELECT to_vnum AS n, direction FROM exits "
+            "WHERE from_vnum=? AND to_vnum IS NOT NULL "
+            "UNION ALL SELECT from_vnum, direction FROM exits "
+            "WHERE to_vnum=?", (vnum, vnum)).fetchall()
+        return {r["n"] for r in rows if r["direction"] in GRID_DIRS}
+
+    def name_overland(self, start, name):
+        """Flood the area-less compass component around `start` into the
+        overland area `name` (or grow `start`'s overland area if it already
+        has one). Returns (area_id, rooms newly assigned), or None if `start`
+        is uncharted, in a normal area, or `name` belongs to a normal area."""
+        room = self.get_room(start)
+        if room is None:
+            return None
+        area_id = room["area_id"]
+        if area_id is None:
+            row = self.conn.execute("SELECT area_id FROM areas WHERE name=?",
+                                    (name,)).fetchone()
+            if row is not None and not self.is_overland_area(row["area_id"]):
+                return None
+            area_id = self.get_or_create_area(name, OVERLAND_AUTHOR)
+            seeds = [start]
+            found = {start}
+        elif self.is_overland_area(area_id):
+            seeds = [r["vnum"] for r in self.conn.execute(
+                "SELECT vnum FROM rooms WHERE area_id=?", (area_id,))]
+            found = set()
+        else:
+            return None
+        q = list(seeds)
+        seen = set(seeds)
+        while q:
+            u = q.pop()
+            for n in self.compass_neighbours(u):
+                if n in seen:
+                    continue
+                seen.add(n)
+                r = self.get_room(n)
+                if r is not None and r["area_id"] is None:
+                    found.add(n)
+                    q.append(n)
+        self.conn.executemany("UPDATE rooms SET area_id=? WHERE vnum=?",
+                              [(area_id, v) for v in found])
+        self.conn.commit()
+        return area_id, len(found)
+
     # ----------------------------------------------------- mobs (v3)
     def upsert_mob(self, mob, area_id, area_name, scanned_by, now):
         """Insert a vscan'd mob, or refresh an existing one. Identity is
@@ -499,6 +568,30 @@ class MapDB:
         return self.conn.execute(
             "SELECT * FROM mobs WHERE name=? AND area_name=?",
             (name, area_name or "")).fetchone()
+
+    def area_mobs(self, area_id, area_name):
+        """Mobs filed under an area (for `Areadetail`), sorted by name."""
+        return self.conn.execute(
+            "SELECT name, class FROM mobs WHERE area_id=? OR area_name=? "
+            "ORDER BY name", (area_id, area_name or "")).fetchall()
+
+    def area_links(self, area_id):
+        """Charted exits from this area's rooms into a room of another area
+        (or an unrated one): from_vnum, direction, to_vnum, area_name
+        (NULL if unrated). For `Areadetail`."""
+        return self.conn.execute(
+            "SELECT e.from_vnum, e.direction, e.to_vnum, a.name AS area_name "
+            "FROM exits e JOIN rooms r ON e.from_vnum = r.vnum "
+            "LEFT JOIN rooms t ON e.to_vnum = t.vnum "
+            "LEFT JOIN areas a ON t.area_id = a.area_id "
+            "WHERE r.area_id = ? AND e.to_vnum IS NOT NULL "
+            "AND (t.area_id IS NULL OR t.area_id != ?) "
+            "ORDER BY e.from_vnum, e.direction", (area_id, area_id)).fetchall()
+
+    def area_room_count(self, area_id):
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM rooms WHERE area_id=?",
+            (area_id,)).fetchone()[0]
 
     def mob_count(self):
         return self.conn.execute("SELECT COUNT(*) FROM mobs").fetchone()[0]

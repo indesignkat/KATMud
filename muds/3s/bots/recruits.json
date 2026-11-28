@@ -11,8 +11,11 @@
     "e", "e", "e", "e", "e", "n",
     "w", "w", "w", "sw", "w", "s", "w"
   ],
+  "_mobs_note": "List order is priority. With 3+ blurs: Otyg, then a guard, sending blur right before each kill, and recruits are walked past. Under 3 blurs: recruits only. Exact long names because 'guard' alone also hits Otyg and the guard platemail.",
   "mobs": [
-    {"match": "recruit", "target": "recruit", "contains": true}
+    {"match": "otyg, the giant guard instructor", "target": "otyg", "if": "blur_n>=3", "before": ["blur"]},
+    {"match": "a giant elite guard in training", "target": "guard", "if": "blur_n>=3", "before": ["blur"]},
+    {"match": "recruit", "target": "recruit", "contains": true, "if": "blur_n<3"}
   ],
   "after_kill": [],
   "skip_phrases": [

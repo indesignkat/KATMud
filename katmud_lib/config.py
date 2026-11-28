@@ -88,7 +88,10 @@ KEYED_LIST_SECTIONS = {
 # e.g. 3s's `aset look_monster italics` / `aset look_player underline` /
 # `setmod DISPLAY_ROOMID 1`, which must fire for every guild.
 SET_LIST_SECTIONS = ("gags", "chat_gags", "kill_patterns",
-                     "setup_commands")
+                     "setup_commands",
+                     # ignores: lowercased player names whose chat and
+                     # tells are hidden everywhere (#ignore). Kept global.
+                     "ignores")
 # Whole-value replace: if the layer defines it at all, it wins.
 REPLACE_SECTIONS = ("vitals", "login_commands")
 

@@ -121,8 +121,10 @@ class CubeMap:
                     first[to] = first[r] or mask
                     order.append(to)
                     q.append(to)
-        rooms = [r for r in order
-                 if any(v == 0 for v in self.rooms.get(r, {}).values())]
+        # a room only known as a destination (the mud names walked exits
+        # even after `Cube reset`) has never been entered: it needs a visit
+        rooms = [r for r in order if r not in self.rooms
+                 or any(v == 0 for v in self.rooms[r].values())]
         if not rooms:
             return None
         target = next((r for r in rooms if self._maybe_new(r)), rooms[0])

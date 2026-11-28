@@ -216,6 +216,25 @@ def parse_inv_line(line):
     return {_INV_SECTIONS[m.group(1)]: int(m.group(2))}
 
 
+# 3k: the follower's footer section is named after its KIND, not a fixed
+# word (e.g. `Bayen  [ 384/1040|36%|  8c]`).
+_INV_3K_RE = re.compile(
+    r"^([A-Za-z]+)\s+\[\s*\d+/\s*\d+\|\s*\d+%\|\s*(\d+)c\]")
+
+
+def parse_inv_footer_3k(line):
+    """A 3k `inv` footer line -> (section, corpses), or None."""
+    m = _INV_3K_RE.search(line)
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def hpbar_corpses(stripped):
+    """Corpses on you from the 3k FFF hpbar1 `C:N` token (3kdb tintin,
+    modules/mip/stats.tin), or None."""
+    m = re.search(r"(?<![A-Za-z])C:\s*(\d+)", stripped)
+    return int(m.group(1)) if m else None
+
+
 # --- tier advancement (max-Circle Cr[...] messages) -------------------
 # Once a necro hits max Circle, Cr[...] stops being a % and cycles these
 # wordy messages toward the next tier. Ordered 0 (just started) -> last

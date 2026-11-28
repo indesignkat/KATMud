@@ -61,6 +61,7 @@ class BuilderDialog(tk.Toplevel):
         self.title("Aliases & Triggers (cascade)")
         self.configure(bg=BG)
         self.geometry("860x560")
+        client._track_popup(self, "builder")
         self.transient(client.root)
 
         def mklabel(parent, txt):
@@ -350,6 +351,7 @@ class KeybindDialog(tk.Toplevel):
         self.title("Keybindings")
         self.configure(bg=BG)
         self.geometry("520x480")
+        client._track_popup(self, "keybind")
         self.transient(client.root)
 
         tk.Label(self, text="Bindings (scope shown per entry):",
@@ -474,6 +476,7 @@ class FontDialog(tk.Toplevel):
         self.title("Font")
         self.configure(bg=BG)
         self.geometry("380x440")
+        client._track_popup(self, "font")
         self.transient(client.root)
 
         tk.Label(self, text="Typeface:", bg=BG, fg=FG).pack(

@@ -31,13 +31,16 @@ from collections import deque, namedtuple
 from tkinter import font as tkfont
 from tkinter import simpledialog
 
-from . import (angel, bard, blade, changeling, config, credentials, cube,
+from . import (angel, bard, blade, changeling, config, craft, credentials,
+               cube,
                dialogs,
-               elemental, gentech, juggernaut, knight, mage, mapdata,
+               elemental, gentech, juggernaut, killlog, killwin, knight, mage,
+               mapdata,
                mapparse,
                mapsql, mobdb, monk,
                necro, paths,
-               picker, profiles, viking, warder)
+               picker, profiles, satchel, scrollview, viking, vocab,
+               warder)
 from .protocol import (MudConnection, highlight_spans, parse_composite,
                        strip_mip_colors, tag_to_style)
 from .widgets import MONO, MapPane, VitalsBar
@@ -170,6 +173,8 @@ _DIR_OPPOSITE = {
 # 3k shows a multiplicity tag like "A Spiral Gun {2}." when more than one of
 # the same mob/item is in the room - strip it before matching a bot whitelist
 # entry, or an exact-match Run bot never recognizes the mob at all.
+# A Run mob entry's `if` gate: "blur_n>=3".
+RUN_GATE_RE = re.compile(r"^\s*(\w+)\s*(>=|<=|==|>|<)\s*(-?\d+)\s*$")
 RUN_COUNT_TAG_RE = re.compile(r"\s*\{\d+\}\s*$")
 # Kayos Wars appends a status tag to each mob's room line - 'A small imp
 # [freezing alerting]' - carrying the damage type (randomised per event)
@@ -206,6 +211,12 @@ CORPSE_LINE_RE = re.compile(r"\bcorpse of\b", re.IGNORECASE)
 # instead of reading the room as clear and walking off mid-fight.
 RUN_ATTACKING_RE = re.compile(
     r"^(.+?)(?:\s+\[[^\]]*\])?\s+attacking you!\.?\s*$", re.IGNORECASE)
+# 3k ascended mode (guild powers off): its hpbar is the only one with a space
+# after the colon, 'HP: 3400/3400 SP: 23876/17228 CD: G2N:15%'. Every mortal
+# 3k guild bar seen in the logs is 'HP:N/N' (blade, changeling-style) or
+# 'HP[N' (necro) - either one means we've descended.
+ASCENDED_BAR_RE = re.compile(r"^HP: \d+/\d+ SP: \d+/\d+")
+MORTAL_BAR_RE = re.compile(r"^\[?HP(?::\d|\[)")
 # Max times one trigger may fire in a row (same pattern, no other trigger or
 # manual command in between) before we suppress it as a runaway loop.
 TRIGGER_RECURSION_LIMIT = 10
@@ -322,12 +333,18 @@ class MudClient:
         # The count the last fight ENDED on, held for the killing-blow line
         # that arrives after the fight-over packet - see _stash_rounds.
         self._rounds_at_end = 0
+        # Rounds of fights you walked away from, by lowercased mob name,
+        # until that mob dies - see _carry_rounds.
+        self._round_carry = {}
+        self._stash_enemy, self._stash_at = "", 0.0
         self.in_combat = False
         self._last_damage_t = 0.0       # heartbeat for _combat_stale_check
         self._dmg_line_seen = False     # has the paid `numbers` perk
         self._merc_line_held = ""       # a wrapped merc status line's head
         self._glance_due = None         # when a glance went out (see
                                         # _glance_scan_line)
+        self._mapfind_due = None        # no-arg Mapfind's glance (see
+                                        # _mapfind_scan_line)
         self._gmcp_room_items = set()   # GMCP-confirmed scenery, not mobs
         self._gmcp_room_monsters = {}   # lowername -> count, entry-only
         self._gmcp_room_mob_names = {}  # lowername -> original spelling
@@ -427,6 +444,8 @@ class MudClient:
         self.elem_win = None            # detached Elemental Status panel
         self.angel_transfigs = None     # shown transfigs (GMCP), None=unseen
         self.angel_gxp = None           # % to next station, 2dp (GMCP)
+        self.angel_soul = None          # Soul Charge %, caps at 100 (GMCP)
+        self._angel_line = ""           # last rendered status line
         self.gentech = {}               # merged GMCP + hpbar status fields
         self._gentech_line = ""         # last rendered status line
         self.monk = {}                  # merged GMCP + prompt/gs monk fields
@@ -440,6 +459,17 @@ class MudClient:
         self.warder = {}                # merged GMCP + prompt/gs warder fields
         self._warder_line = ""          # last rendered status line
         self.blade_win = None           # detached Bladesinger Status panel
+        self.craft_win = None           # detached Crafting panel (any guild)
+        self.craft_state = craft.new_state()    # merged Craft.* + cscore text
+        self._craft_announced = set()   # builds already alerted as finished
+        self._craft_dirty = False       # state changed since the snapshot file
+        self._kill_pending = []         # kills awaiting their payout lines
+        self._xp_seen = None            # last Char.XP total
+        self._xp_jump = 0               # biggest single XP gain since a kill
+        self.kill_win = None            # detached kill tracker (#kills best)
+        self._fight_t0 = None           # when in_combat last went on
+        self._fight_end = None          # (secs, at) of the fight that ended
+        self._party_fight = False       # a mob is on a party member
         self.blade_flags = {}           # prompt [CoCsBlMsRvFl] -> active effects
         self.blade_skills = []          # ordered `skills` rows, for the panel
         self.blade_total_spent = None
@@ -471,6 +501,7 @@ class MudClient:
         self._viking_gmcp_rows = {}     # key -> {group: {identity: rec}}
         self._viking_gmcp_sweep = {}    # package -> rows buffered mid-sweep
         self._viking_voyage = {}        # voyage + voyage_meta, merged
+        self._viking_gmcp_window = {}   # hird_from / landmark_chunk
         self._voyage_due = None         # next voyage arrival (time.time())
         self._settler_line = None       # last info-pane edict/action line
         # Cube: the masked-exit cube explorer (see cmd_cube)
@@ -486,6 +517,7 @@ class MudClient:
         self._cube_wait_t0 = None       # waiting on a devil here since
         self._cube_swung = False        # ... and already sent it a kill
         self._cube_portals = set()      # portal rooms already stopped at
+        self._cube_ends = set()         # one-exit rooms already stopped at
         self._cube_goal = None          # `Cube to <room>` destination
         self._cube_why = ""             # what the walker is waiting on
         self._cube_find = None          # `Cube find <word>`: NPC to stop at
@@ -512,6 +544,10 @@ class MudClient:
         self._vsettle_lines = []        # `settlements` output lines
         self._vpouch_capture = False    # arming flag while reading `vpouch`
         self._vpouch_lines = []         # accumulated `vpouch` output lines
+        self._satchel_lines = None      # `stashlist` lines while Satchel reads
+        self._herds_queue = None        # lineages Herds has still to read
+        self._herds_lines = []          # the current market readout
+        self._herds_sent = 0            # buys Herds has sent this run
         self._vtradestock_capture = False  # arming flag for `vtrade stock`
         self._vtradestock_lines = []    # accumulated `vtrade stock` lines
         self._vtrade_stock = {}         # last parsed `vtrade stock` totals
@@ -522,6 +558,8 @@ class MudClient:
         self._bands_lines = None        # a price table mid-capture
         self._vtrade_bands = {}         # good -> (min, max, read at)
         self._overview_good = None      # a market overview mid-read
+        self._caps_lines = None         # a `vtrade stock` readout mid-read
+        self._raid_caps = {}            # good -> the cap set on it
         self._missionlist_capture = False  # arming flag for `vmission list`
         self._missionlist_lines = []    # accumulated `vmission list` lines
         self._missionlist_saw_board = False  # True once 'Global Mission Board' seen
@@ -556,6 +594,7 @@ class MudClient:
         self._necro_powers_capture = None   # accumulator during a `powers` read
         self._necro_gmcp_sweep = None       # accumulator during a Guild.Powers sweep
         self._necro_auto_last = {}          # auto-command cooldown timestamps
+        self._necro_follower = ""           # raised undead's name: never a target
         # `Reagents` restock: while _reagents_target is set we capture the
         # fresh `gs` reagent counts, then buy each up to the target.
         self._reagents_target = None
@@ -565,6 +604,8 @@ class MudClient:
         self.merc_state = {}    # latest BBC mercenary feed (see mip_mercenary)
         self.last_unknown_mip = ""
         self._fff_combat = False
+        self._fff_enemy = ""    # last K the mud sent (see mip_vitals_composite)
+        self._ascended = False  # 3k ascended mode (see _ascended_scan_line)
         self._hold_job = None
         # #dmg splits rounds by whatever burst this character has: a
         # STATE (3s bladesinger portals, katmud_scripts sets
@@ -860,6 +901,7 @@ class MudClient:
         self._explore_area_name = ""
         self._explore_start_n = 0       # stub count at start (for the report)
         self._explore_tried = set()     # (from_vnum, direction) done/failed
+        self._explore_fence = set()     # `Explore fence <dir>`: edges never taken
         self._explore_recharted = set()  # (from,dir) re-stubbed to fix a dupe
                                         # this run (bounds the re-chart loop)
         self._explore_flagged = set()   # (from,dir) reported for manual review
@@ -950,12 +992,16 @@ class MudClient:
         # `Toggle flat`: Hunt only takes cardinal/ordinal exits (skips u/d),
         # for areas that get harder as you descend. Persisted; off by default.
         self.hunt_flat = bool(self.setting("hunt_flat", False))
+        # `Toggle ignorecombat`: charting + Explore walk on through fights
+        # (no gate hold, no auto-pause) - for mapping past aggro trash.
+        self.chart_ignore_combat = bool(self.setting("chart_ignore_combat",
+                                                     False))
         # Hunt-only "area cleared" safety net: after this many consecutive
         # rooms with no combat, walk back to the start room (re-pathfinding
         # via _bot_home_step, same as the deadman return) and stop. 0 = off.
-        self.hunt_clear_limit = int(self.setting("hunt_clear_limit", 30) or 0)
+        self.hunt_clear_limit = int(self.setting("hunt_clear_limit", 50) or 0)
         self.wander_clear_limit = int(
-            self.setting("wander_clear_limit", 30) or 0)
+            self.setting("wander_clear_limit", 50) or 0)
         # --- two map modes (see the `Chart` command) ---
         # FOLLOWING (default): the current room follows the vnum in each
         # DDD packet. The client never writes the map, so a fast walk can
@@ -1108,7 +1154,9 @@ class MudClient:
         self.highlights = self.compile_highlights(
             c.get("highlights", []) or [])
         self.chat_gags = self.compile_gags(c.get("chat_gags", []) or [])
-        kp = c.get("kill_patterns", []) or DEFAULT_KILL_PATTERNS
+        self.ignores = {str(n).strip().lower()
+                        for n in c.get("ignores", []) or []}
+        kp =c.get("kill_patterns", []) or DEFAULT_KILL_PATTERNS
         self.kill_res = self.compile_gags(kp)
         # On-kill loot routine (first-class, replaces the per-guild
         # "dealt the killing blow to" trigger): {solo, party, toggle}. Fired
@@ -1192,6 +1240,11 @@ class MudClient:
         character last quit, so a viking doesn't have to pull it up by
         hand every login. Deferred a beat past build_ui so the window
         opens over a laid-out main window rather than a zero-size one."""
+        if self._win_state("craft_open"):
+            try:
+                self.open_craft_status()
+            except tk.TclError:
+                pass
         entry = self.STATUS_WINDOWS.get((self.guild or "").lower())
         if not entry:
             return
@@ -1277,6 +1330,13 @@ class MudClient:
         if self.guild.lower() == "bladesingers":
             m_tools.add_command(label="Bladesinger Status...",
                                 command=self.open_bladesinger_status)
+        if self.mud == "3s":
+            m_tools.add_command(label="Crafting...",
+                                command=self.open_craft_status)
+        m_tools.add_command(label="Kills...",
+                            command=self.open_kill_tracker)
+        m_tools.add_command(label="Kills (all characters)...",
+                            command=lambda: self.open_kill_tracker(True))
         m_tools.add_separator()
         m_tools.add_command(label="Reload cascade",
                             command=self.reload_cascade)
@@ -1285,6 +1345,9 @@ class MudClient:
                             command=self._switch_character)
         menubar.add_cascade(label="Tools", menu=m_tools)
         self.root.config(menu=menubar)
+        if self._viking_focus_bind is None:     # raise popups with the main
+            self._viking_focus_bind = self.root.bind(
+                "<FocusIn>", self._viking_raise_with_main, add="+")
         self.root.bind("<Control-equal>", lambda e: self.bump_font(+1))
         self.root.bind("<Control-plus>", lambda e: self.bump_font(+1))
         self.root.bind("<Control-minus>", lambda e: self.bump_font(-1))
@@ -1309,11 +1372,21 @@ class MudClient:
         # --- main split ---
         self.paned = tk.PanedWindow(self.root, orient="horizontal",
                                     bg="#1a1a1a", sashwidth=5)
-        self.text = tk.Text(self.paned, bg="#101014", fg="#cccccc",
+        # The output and, under it while scrolled back, the live strip
+        # (scrollview.LiveStrip: the newest lines keep showing).
+        self.text_frame = tk.Frame(self.paned, bg="#101014")
+        self.text = tk.Text(self.text_frame, bg="#101014", fg="#cccccc",
                             font=self.base_font, wrap="word",
                             state="disabled", padx=8, pady=6,
                             insertbackground="#cccccc",
                             selectbackground="#334466")
+        self.text.pack(side="top", fill="both", expand=True)
+        self.live = scrollview.LiveStrip(
+            self.text_frame, self.text,
+            lines=int(self.setting("scrollback_live_lines", 8) or 0),
+            font=self.base_font)
+        self.live.widget.bind("<Button-1>", lambda e: self.entry.focus_set())
+        self.finder = scrollview.Finder(self.text)
         right = self.right_pane = tk.PanedWindow(self.paned, orient="vertical",
                                                  bg="#1a1a1a", sashwidth=5)
         self.chat = tk.Text(right, bg="#14101a", fg="#ccaadd",
@@ -1344,7 +1417,7 @@ class MudClient:
         right.add(self.chat, minsize=80)
         right.add(self.map, minsize=100, height=240)
         right.add(self.info, minsize=60)
-        self.paned.add(self.text, minsize=400)
+        self.paned.add(self.text_frame, minsize=400)
         self.paned.add(right, minsize=220, width=320)
 
         self.vit_frame = tk.Frame(self.root, bg="#15151c")
@@ -1358,6 +1431,7 @@ class MudClient:
                               font=self.base_font,
                               insertbackground="#eeeeee", relief="flat")
         self.entry.bind("<Return>", self.on_enter)
+        self.entry.bind("<Tab>", self.complete_input)
         self.entry.bind("<Up>", self.history_up)
         self.entry.bind("<Down>", self.history_down)
         # Numpad must be intercepted at the WIDGET level: Tk runs
@@ -1366,6 +1440,7 @@ class MudClient:
         self.entry.bind("<KeyPress>", self.on_keypress)
         self.root.bind("<KeyPress>", self.on_keypress)
         self.root.bind("<Escape>", self.handle_escape)
+        self.root.bind("<Control-f>", self.find_open)
         self.root.bind("<Prior>", lambda e: self.page_output(-1))
         self.root.bind("<Next>", lambda e: self.page_output(+1))
 
@@ -1376,6 +1451,9 @@ class MudClient:
         self.paned.pack(side="top", fill="both", expand=True)
         self.root.after(200, self.restore_pane_sashes)  # once panes are sized
         self.entry.focus_set()
+        # Launched detached by the picker, which then exits: claim the
+        # foreground ourselves once drawn (picker.py grants the right).
+        self.root.after(300, self._take_focus)
         self.text.bind("<Button-1>", self.click_press)
         self.text.bind("<B1-Motion>", self.click_drag)
         self.text.bind("<ButtonRelease-1>", self.click_release)
@@ -1441,6 +1519,8 @@ class MudClient:
                 f"No '{canonical}' guild layer for {self.mud}. "
                 f"Available: {avail}", "#cc6666")
             return
+        self._vocab_save()              # the dictionary is per guild too
+        self._vocab_obj = None
         self.guild = canonical
         self._load_viking_map()         # no-op unless swapping TO vikings
         self._load_viking_bands()
@@ -1624,6 +1704,8 @@ class MudClient:
         widget.configure(state="disabled")
         if at_bottom and not (self.frozen and widget is self.text):
             widget.see("end")
+        if widget is self.text:
+            self._live_follow()
 
     def write_local(self, msg, color="#8899aa", widget=None):
         widget = widget or self.text
@@ -1637,6 +1719,8 @@ class MudClient:
         widget.configure(state="disabled")
         if not (self.frozen and widget is self.text):
             widget.see("end")
+        if widget is self.text:
+            self._live_follow()
         # Tee client-side narration into the open session log so a single #log
         # captures the [explore]/[chart]/[map]/Mapcheck decisions, #chartdebug
         # traces and the '> cmd' echo (none of which reach the text stream).
@@ -1712,6 +1796,14 @@ class MudClient:
             self._macro_stop(why); acted = True
         if getattr(self, "_cube_on", False):
             self._cube_stop(why); acted = True
+        if getattr(self, "_chaossea_on", False):
+            self._chaossea_stop(why); acted = True
+        # SF2 gauntlet (katmud_scripts.py): its var holds the args while it
+        # runs and "off" once stopped; `sf2 off` is its own stop.
+        if str(self.vars.get("sf2", "")).strip().lower() not in (
+                "", "0", "off"):
+            self.process_input("sf2 off")
+            acted = True
         # also halt the script-based bot (katmud_scripts.py reads this var;
         # "off" is its documented stop) so this is one kill switch for every
         # automation style.
@@ -1752,6 +1844,65 @@ class MudClient:
         self.entry.delete(0, "end")
         return None
 
+    def _live_follow(self):
+        # getattr: a #hotswap keeps the old window, which has no strip.
+        live = getattr(self, "live", None)
+        if live is not None:
+            live.follow()
+
+    # ------------------------------------------------ find (Ctrl+F)
+    def find_open(self, _event=None):
+        """A find bar over the input line. Enter = next older hit,
+        Shift+Enter = next newer, Esc = close. Case-insensitive plain text;
+        it pauses the output (like scrolling back) so the hit stays put."""
+        if getattr(self, "finder", None) is None:
+            return "break"              # a #hotswap'd window has no finder
+        if getattr(self, "find_bar", None) is None:
+            self.find_bar = tk.Frame(self.root, bg="#222230")
+            tk.Label(self.find_bar, text="Find:", bg="#222230", fg="#8899aa",
+                     font=self.small_font, padx=6).pack(side="left")
+            self.find_entry = tk.Entry(
+                self.find_bar, bg="#1e1e26", fg="#eeeeee",
+                font=self.base_font, insertbackground="#eeeeee",
+                relief="flat")
+            self.find_entry.pack(side="left", fill="x", expand=True)
+            self.find_info = tk.Label(self.find_bar, text="", bg="#222230",
+                                      fg="#8899aa", font=self.small_font,
+                                      padx=8)
+            self.find_info.pack(side="left")
+            self.find_entry.bind("<Return>", lambda e: self.find_step(True))
+            self.find_entry.bind("<Shift-Return>",
+                                 lambda e: self.find_step(False))
+            self.find_entry.bind("<Escape>", self.find_close)
+        if not self.find_bar.winfo_ismapped():
+            self.find_bar.pack(side="bottom", fill="x", before=self.status)
+        self.find_entry.focus_set()
+        self.find_entry.select_range(0, "end")
+        return "break"
+
+    def find_step(self, older=True):
+        pat = self.find_entry.get()
+        if pat != self.finder.pattern:
+            n = self.finder.search(pat)
+            self._find_count = n
+        pos = self.finder.step(older=older)
+        if pos is None:
+            self.find_info.configure(text="no matches" if pat else "",
+                                     fg="#cc6666")
+            return "break"
+        self.freeze_output()
+        self.find_info.configure(
+            text=f"{self._find_count} found  (Enter older, Shift+Enter "
+                 "newer, Esc close)", fg="#8899aa")
+        return "break"
+
+    def find_close(self, _event=None):
+        self.finder.clear()
+        self.finder.pattern = ""
+        self.find_bar.pack_forget()
+        self.entry.focus_set()
+        return "break"
+
     def page_output(self, direction):
         if not self.frozen:
             self.freeze_output()
@@ -1791,6 +1942,8 @@ class MudClient:
             text = self._knight_line
         elif self.guild.lower() == "warders" and self._warder_line:
             text = self._warder_line
+        elif self.guild.lower() == "angels" and self._angel_line:
+            text = self._angel_line
         elif self.stat1 or self.stat2:
             text = f"{self.stat1}    {self.stat2}"
         elif self.viking_spells:
@@ -1938,6 +2091,7 @@ class MudClient:
         self._viking_gmcp_rows = {}
         self._viking_gmcp_sweep = {}
         self._viking_voyage = {}
+        self._viking_gmcp_window = {}
         self._voyage_due = None
         self._viking_map_dims = {}
         # A stated maximum is only authoritative while GMCP is actually
@@ -2370,7 +2524,7 @@ class MudClient:
         # stands instead of walking out mid-combat (autocombat + the kill
         # trigger resolve the fight; the next move waits). A single guarded
         # retry avoids stacking timers.
-        if self.in_combat:
+        if self.in_combat and not self.chart_ignore_combat:
             if self._sql_combat_hold_job is None:
                 self._sql_combat_hold_job = self.root.after(
                     400, self._sql_pump_retry)
@@ -2379,6 +2533,7 @@ class MudClient:
         self._sql_gate_open = False
         self._sql_chart_from = self._sql_cur_vnum
         self._sql_chart_move = cmd.strip().lower()
+        self._sql_chart_manual = manual
         self._sql_bad = self._sql_ddd = None
         # A fresh move supersedes any timed-out one: its late packet would
         # now be ambiguous, so drop the stash rather than risk mischarting.
@@ -2410,6 +2565,22 @@ class MudClient:
                 f"no-BAD timeout after '{self._sql_chart_move}' from "
                 f"{self._sql_chart_from} - released; will still chart it if "
                 "its packet arrives before the next move")
+            # A typed move down a LISTED exit that sent no room packet most
+            # likely put us in a room with no vnum (the 3s Megatech elevator).
+            # Keeping the old vnum would chart the step OUT of it as an edge
+            # from the room we left - that linked Megatech floor 100's 34405
+            # to floor 150's 34406. Forget the position until the next room
+            # packet re-pins it; a late packet still charts via the stash.
+            # Typed only: Explore waits on a known position, and its probes
+            # into closed doors must not stall it.
+            frm, mv = self._sql_chart_from, self._sql_chart_move
+            if getattr(self, "_sql_chart_manual", False) and (
+                    mv in self.mapdb.exit_dirs(frm)
+                    or any((e["command"] or "").lower() == mv
+                           for e in self.mapdb.iter_exits(frm))):
+                self._sql_cur_vnum = None
+                self._sql_chart_dbg(f"'{mv}' from {frm} sent no room - "
+                                    "position unknown until the next packet")
             self._sql_chart_from = self._sql_chart_move = None
             # Open the gate but DELAY the pump one beat: Explore now queues
             # whole plans in the buffer, so an instant pump would send the
@@ -2614,6 +2785,14 @@ class MudClient:
                 self.write_local(f"[map] backfilled area for {v}: {area}",
                                  "#66cc66")
                 self.sql_set_status()
+            elif v is not None and not area and self.mapdb.has_room(v) \
+                    and self.mapdb.get_room(v)["area_id"] is None:
+                ov = self._sql_overland_area_for(v)
+                if ov is not None:
+                    self.mapdb.set_room_area(v, ov)
+                    self.write_local(f"[map] {v} joined overland "
+                                     f"'{self._area_name(ov)}'", "#66cc66")
+                    self.sql_set_status()
             # a re-rate held the charting gate shut (no-BAD timer cancelled on
             # arrival) - reopen it whether or not a name came back, else the
             # walk stalls. Guarded so a manual non-gated #map rate is untouched.
@@ -2633,7 +2812,9 @@ class MudClient:
 
         self._sql_in_house = False
         area_id = self.mapdb.get_or_create_area(area, coder) if area \
-            else None
+            else self._sql_overland_area_for(obs.vnum, prev, via)
+        if area_id is not None and not area:
+            area = self._area_name(area_id)
         self.mapdb.upsert_room(obs.vnum, short_desc=obs.short_desc,
                                area_id=area_id)
         for d in obs.exits:                  # stub the room's own exits
@@ -2650,6 +2831,57 @@ class MudClient:
             "#66cc66")
         self.sql_set_status()
         self._sql_gate_release()            # new room charted: send next
+
+    def _sql_overland_area_for(self, vnum, prev=None, via=None):
+        """Named overland area for a room that rated with no AREA NAME, or
+        None. A room already in an overland keeps it (an area-less re-chart
+        must not wipe it back to NULL). Otherwise, only a room that rated as
+        overland ('Caution is Advised') joins, and only an overland it is
+        compass-linked to - the move just made (prev/via) or a charted exit.
+        Hubs rate area-less too but hang off portal/enter, so stay out."""
+        old = self.mapdb.get_room(vnum)
+        if old is not None and self.mapdb.is_overland_area(old["area_id"]):
+            return old["area_id"]
+        if not self._sql_rate_overland:
+            return None
+        cands = [prev] if (prev is not None
+                           and via in self.CARDINAL_DIRS) else []
+        cands += sorted(self.mapdb.compass_neighbours(vnum))
+        for n in cands:
+            r = self.mapdb.get_room(n)
+            if r is not None and self.mapdb.is_overland_area(r["area_id"]):
+                return r["area_id"]
+        return None
+
+    def sql_mapoverland(self, arg):
+        """`Mapoverland <name>`: standing on an area-less overland room, name
+        its whole compass-connected area-less patch as overland `<name>` so
+        Explore, Mapcheck and the map pane treat it like an area. In a named
+        overland, `Mapoverland` re-floods it to pick up rooms charted since."""
+        if self.mapdb is None:
+            self.write_local("[map] sqlite backend not loaded.", "#cc6666")
+            return
+        v = self._sql_cur_vnum
+        if v is None or not self.mapdb.has_room(v):
+            self.write_local("Stand in a charted room first.", "#cc6666")
+            return
+        aid = self.mapdb.get_room(v)["area_id"]
+        name = arg.strip()
+        if aid is None and not name:
+            self.write_local("Usage: Mapoverland <name> (e.g. Mapoverland "
+                             "Science Overland)", "#cc9933")
+            return
+        res = self.mapdb.name_overland(v, name)
+        if res is None:
+            self.write_local(
+                f"[map] can't: room {v} is in area '{self._area_name(aid)}'"
+                if aid is not None else
+                f"[map] can't: '{name}' is already a normal area", "#cc6666")
+            return
+        aid, n = res
+        self.write_local(f"[map] overland '{self._area_name(aid)}': {n} "
+                         "room(s) added", "#66cc66")
+        self.sql_set_status()
 
     def sql_set_status(self, extra=""):
         """Render the neighborhood map pane for the sqlite backend
@@ -3033,6 +3265,9 @@ class MudClient:
                           self._toggle_mapdetail),
             "flat": ("Hunt skips up/down exits", self.hunt_flat,
                      self._toggle_hunt_flat),
+            "ignorecombat": ("charting/Explore walk on through fights",
+                             self.chart_ignore_combat,
+                             self._toggle_chart_ignore_combat),
             "gmcp": ("GMCP feed (reconnect to apply)", self.gmcp_on,
                      self._toggle_gmcp),
         }
@@ -3045,6 +3280,12 @@ class MudClient:
         if self.guild.lower() == "elementals":
             reg["evokeage"] = ("one `evoke age` per fight",
                                self.evoke_age_auto, self._toggle_evoke_age)
+        if self.mud == "3s":
+            alerts = self.setting("craft_alerts") or {}
+            for key, desc in craft.ALERTS + (
+                    ("csound", "crafting: sound on alerts"),):
+                reg[key] = (desc, alerts.get(key, key != "csound"),
+                            (lambda k=key: self._toggle_craft_alert(k)))
         for name in sorted(set(self.trigger_toggle_of.values())):
             pats = [p for p, n in self.trigger_toggle_of.items()
                     if n == name]
@@ -3095,6 +3336,14 @@ class MudClient:
             f"[flat {'on' if self.hunt_flat else 'off'}] Hunt "
             f"{'skips' if self.hunt_flat else 'allows'} up/down exits.",
             "#44aaff")
+
+    def _toggle_chart_ignore_combat(self):
+        self.chart_ignore_combat = not self.chart_ignore_combat
+        self.set_setting("chart_ignore_combat", self.chart_ignore_combat)
+        self.write_local(
+            f"[ignorecombat {'on' if self.chart_ignore_combat else 'off'}] "
+            f"Charting/Explore {'walk on through' if self.chart_ignore_combat else 'stop for'}"
+            " fights.", "#44aaff")
 
     def _toggle_necroguard(self):
         self.necro_guard = not self.necro_guard
@@ -3183,10 +3432,16 @@ class MudClient:
             self._combat_start_fired = False
             self._combat_if_fired = set()
             self._try_combat_start()
+            # on_vitals cannot see a fight start: 3s sends Char.Vitals only
+            # when hp/sp CHANGE (logs/gmcp_20261010_161707.log), so a fight
+            # nobody hits you in (party, not tanking) sends none at all.
+            self.call_hook("on_combat_start")
         if self.map_backend != "sqlite" or self.mapdb is None:
             return
         if self._bot_on or self._run_on or self._explore_on or self._agent_on:
             return
+        if self.chart_ignore_combat:
+            return                          # Toggle ignorecombat: chart on
         if fighting:
             if self._sql_chart_resume_job is not None:
                 self.root.after_cancel(self._sql_chart_resume_job)
@@ -3211,6 +3466,59 @@ class MudClient:
         if not self._sql_charting:
             self.write_local("[chart resumed]", "#ffaa44")
             self.sql_set_chart_mode(True, announce=False)
+
+    def sql_areadetail(self):
+        """`Areadetail` - the current room's area: name, coder, rooms
+        charted, every vscan'd mob filed under it with its class, its
+        untested exits (stubs) by room, and its links to other areas."""
+        if self.mapdb is None:
+            self.write_local("[map] sqlite backend not loaded.", "#cc6666")
+            return
+        v = self._sql_cur_vnum
+        if v is None:
+            self.write_local("[areadetail] location unknown - move a room "
+                             "first.", "#cc6666")
+            return
+        row = self.mapdb.get_room(v)
+        if row is None or row["area_id"] is None:
+            self.write_local(f"[areadetail] room {v} has no area yet - rate "
+                             "it (move, or #map rate).", "#cc9933")
+            return
+        aid = row["area_id"]
+        ar = self.mapdb.conn.execute(
+            "SELECT name, author FROM areas WHERE area_id=?",
+            (aid,)).fetchone()
+        name = (ar["name"] if ar else None) or "?"
+        coder = (ar["author"] if ar else None) or "?"
+        mobs = self.mapdb.area_mobs(aid, name)
+        self.write_local(f"Area: {name}   coder: {coder}", "#ccccff")
+        self.write_local(f"  rooms charted: {self.mapdb.area_room_count(aid)}"
+                         f"   mobs scanned: {len(mobs)}")
+        width = max((len(m["name"]) for m in mobs), default=0)
+        if mobs:
+            self.write_local("  Mobs:")
+        for m in mobs:
+            cls = m["class"]
+            cls = f"{cls:,}" if isinstance(cls, int) else (cls or "?")
+            self.write_local(f"    {m['name']:<{width}}  {cls}")
+        stubs = {}
+        for r in self.mapdb.stubs_in_area(aid):
+            stubs.setdefault(r["from_vnum"], []).append(r["direction"])
+        if stubs:
+            self.write_local(f"  (Go <vnum> runs straight to a room, no '#'"
+                             f" - e.g. Go {min(stubs)})", "#8899bb")
+        self.write_local(f"  Untested exits ({sum(map(len, stubs.values()))}):")
+        for fv in sorted(stubs):
+            room = self.mapdb.get_room(fv)
+            desc = (room["short_desc"] if room else None) or "?"
+            self.write_local(f"    #{fv} {desc}: "
+                             + ", ".join(sorted(stubs[fv])))
+        links = self.mapdb.area_links(aid)
+        self.write_local(f"  Links to other areas ({len(links)}):")
+        for e in links:
+            self.write_local(
+                f"    #{e['from_vnum']} {e['direction']} -> "
+                f"{e['area_name'] or '(unrated)'} (#{e['to_vnum']})")
 
     def sql_maproom(self):
         """`Maproom` - details of the current room: area, coder, room id,
@@ -4286,8 +4594,25 @@ class MudClient:
                 "#cc9933")
             return
         mapless = (first == "mapless")
-        filt, watch = self._hunt_targets(words[1:] if mapless else words)
-        self._bot_start(mode, mapless=mapless, hunt_filter=filt,
+        rest = words[1:] if mapless else words
+        fence_vnum = fence_dir = None
+        if mapless and rest[:1] == ["fence"]:
+            # `Hunt mapless fence <dir>`: never take <dir> from this room,
+            # checked against its live exits (Megacity: the elevator is `n`
+            # from every floor's lobby and sends you to whichever floor it
+            # was last set to, so it can't be charted).
+            fence_dir = rest[1] if len(rest) > 1 else ""
+            fence_vnum = self._sql_cur_vnum
+            if fence_dir not in (self.exits or []) or fence_vnum is None:
+                self.write_local(
+                    f"[fence] no '{fence_dir}' exit here (or location "
+                    "unknown). This room's exits: "
+                    + (", ".join(self.exits or []) or "(none)"), "#cc9933")
+                return
+            rest = rest[2:]
+        filt, watch = self._hunt_targets(rest)
+        self._bot_start(mode, mapless=mapless, fence_vnum=fence_vnum,
+                        fence_dir=fence_dir, hunt_filter=filt,
                         hunt_watch=watch)
 
     @staticmethod
@@ -4770,9 +5095,10 @@ class MudClient:
                     f"[fence] fencing off '{fence_dir}': the bot will hunt "
                     f"in any direction from this room EXCEPT '{fence_dir}'. "
                     "It DOES fight in this room.", "#66cc66")
-                self.write_local(
-                    "[fence] locked to this level - only n/s/e/w/ne/nw/se/"
-                    "sw, no u, d, enter or leave.", "#66cc66")
+                if not mapless:     # the level lock lives in _bot_pick_move
+                    self.write_local(
+                        "[fence] locked to this level - only n/s/e/w/ne/nw/"
+                        "se/sw, no u, d, enter or leave.", "#66cc66")
             self.write_local(
                 f"[hunt] roaming {where} - {markers}; "
                 f"attacks any mob it finds via {how}, skips rooms with a "
@@ -4955,7 +5281,17 @@ class MudClient:
         NOT when GMCP Room.Info fed it: that packet arrives BEFORE the room's
         Room.Contents and text, so a room judged here looked empty and the
         bot walked on (logs/din-20261009.log, Ruins of Niroth). On GMCP the
-        room is released by gmcp_room_contents instead."""
+        room is released by gmcp_room_contents instead.
+
+        The walk home judges no rooms, so ANY room packet that shows we
+        moved releases its next step at once; bot_move_ms is only the
+        fallback for one that never comes."""
+        if self._bot_on and self._bot_homing:
+            if self._bot_job and \
+                    self._sql_cur_vnum != getattr(self, "_bot_home_from", None):
+                self.root.after_cancel(self._bot_job)
+                self._bot_job = self.root.after(0, self._bot_home_step)
+            return
         if getattr(self, "_gmcp_info_feed", False):
             return
         if self._bot_on and not self._bot_homing:
@@ -5112,6 +5448,11 @@ class MudClient:
         vitals = self.setting("post_kill_resume_vitals", None) or []
         if not txt and not vitals:
             return
+        # Ascended (3k): guild powers are off, so revalrie can't be cast and
+        # its resume line would never come. `is True`: #hotswap skips
+        # __init__, so the attribute may not exist yet.
+        if getattr(self, "_ascended", False) is True:
+            return
         # The text/vitals dip may only happen solo (e.g. bladesinger revalrie
         # is cast by the noparty kill-trigger). If so, don't arm in a party or
         # we'd wait the full timeout for a release condition that never comes.
@@ -5164,6 +5505,14 @@ class MudClient:
             return False
         return True
 
+    def _ascended_scan_line(self, clean):
+        """The hpbar says which mode we're in, every round - so this needs
+        no ascend/descend text and survives login and reboot."""
+        if ASCENDED_BAR_RE.match(clean):
+            self._ascended = True
+        elif MORTAL_BAR_RE.match(clean):
+            self._ascended = False
+
     def _resume_scan_line(self, clean):
         """One output line: if we're holding for the post-kill resume text and
         it just arrived, release the hold."""
@@ -5192,6 +5541,12 @@ class MudClient:
         for own in (merc, (thrall or {}).get("name", "").lower()):
             if own and own in words:
                 return False
+        # A necro's raised undead: one word ("zcorl") matches as a word of
+        # "Zcorl the Grimare"; an unnamed "a grimare" only as the whole name.
+        undead = getattr(self, "_necro_follower", "")
+        if undead and (low == undead or (" " not in undead
+                                         and undead in words)):
+            return False
         return not self._line_is_party(name)
 
     def _bot_scan_markers(self, spans, clean):
@@ -5366,6 +5721,8 @@ class MudClient:
         compare against). Returns None if there are no exits at all (a real
         dead end, not a charting gap)."""
         exits = list(self.exits or [])
+        if self._bot_fence_vnum and self._sql_cur_vnum == self._bot_fence_vnum:
+            exits = [d for d in exits if d != self._bot_fence_dir]
         if not exits:
             return None
         reverse = _DIR_OPPOSITE.get(self._bot_last_dir)
@@ -5613,7 +5970,10 @@ class MudClient:
                 compiled.append(re.compile(p, re.I))
             except re.error:
                 pass
+        undead = getattr(self, "_necro_follower", "")
         for line in self._hunt_lines:
+            if undead and undead in line.lower():
+                continue                    # our own raised follower
             for rx in compiled:
                 m = rx.search(line)
                 if m and m.group(1):
@@ -5676,6 +6036,7 @@ class MudClient:
             return
         for c in self._edge_cmds(edges[0]):
             self._raw_send(c)                   # bypasses the deadman gate
+        self._bot_home_from = cur               # arriving elsewhere steps on
         self._bot_job = self.root.after(
             int(self._bot_move_s() * 1000), self._bot_home_step)
 
@@ -5752,6 +6113,17 @@ class MudClient:
             self._cube_portals.add(num)
             self._cube_stop(f"found a portal at [{num}] - Cube again to "
                             "keep looking past it")
+            play_sound(self.setting("tell_sound", "beep"))
+            return
+        # The way out of the cubes is a masked room with ONE exit (3s,
+        # 2026-10-10: 22280, six moves past the sign). The map also holds
+        # a second one (22305), so each stops Cube once, like a portal.
+        ends = self._cube_ends
+        if self._cube_find is None and masked and len(exits) == 1 \
+                and num not in ends:
+            ends.add(num)
+            self._cube_stop(f"one-exit room at [{num}] - Cube again to keep "
+                            "looking past it")
             play_sound(self.setting("tell_sound", "beep"))
             return
         # Room.Contents ticks us the moment it lands; this is the fallback
@@ -5947,6 +6319,8 @@ class MudClient:
             return
         if "portal" in last[2]:
             self._cube_portals.add(last[0])     # already found: look past it
+        if cube.is_masked(last[2]) and len(last[2]) == 1:
+            self._cube_ends.add(last[0])        # same for a one-exit room
         # the start room was seen before Cube ran (only masked rooms are
         # learned passively), so seed it
         self._cube_load().observe(last[0], cube.walk_exits(last[2]))
@@ -5970,6 +6344,17 @@ class MudClient:
                          f"room not named '{self._cube_name}'. Cube off / "
                          "Esc to "
                          "stop.", "#66aacc")
+        # one-exit rooms the saved map already knows: no need to explore
+        known = []
+        for r, ex in sorted(self._cube_map.rooms.items()):
+            if r != last[0] and len(ex) == 1 and cube.is_masked(ex):
+                path = self._cube_map.route(last[0], r)
+                if path:
+                    known.append(f"[{r}] {len(path)} moves")
+        if known:
+            self.write_local("[cube] one-exit rooms already mapped: "
+                             + ", ".join(known) + " - `Cube to <room>` "
+                             "walks there.", "#66aacc")
         self._cube_reschedule(0)
 
     def cmd_chaossea(self, arg):
@@ -7155,10 +7540,16 @@ class MudClient:
                                pc.get("start_idx", 0))
 
     def _run_start_finish(self, name, loop, data, steps, start_idx=0):
+        # List order is PRIORITY (first wins). Optional per mob:
+        #   if      gate on a client var, e.g. "blur_n>=3"
+        #   before  commands sent right before the kill, e.g. ["blur"]
         self._run_mobs = [(m["match"].strip().lower(), m["target"].strip(),
-                           bool(m.get("contains")))
+                           bool(m.get("contains")),
+                           str(m.get("if") or "").strip() or None,
+                           [str(c) for c in (m.get("before") or [])])
                           for m in (data.get("mobs") or [])
                           if m.get("match") and m.get("target")]
+        self._run_gate_warned = False
         self._run_setup = list(data.get("setup") or [])
         ak = data.get("after_kill") or []
         self._run_after_kill = [ak] if isinstance(ak, str) else list(ak)
@@ -7378,16 +7769,18 @@ class MudClient:
                 names.append(m.group(1).strip())
         return names
 
-    def _run_match_mob_line(self, raw):
+    def _run_match_mob_line(self, raw, gated=True, ranked=False):
         """Test ONE line against the bot's whitelist. The 3k room shows each
         mob on its own line as '<Long Name>.' (see the capture), so by default
         match line == a botmob's display name; a mob entry with
         "contains": true matches the keyword anywhere in the line (the looser
         keyword style the script bot used). Returns (target_keyword,
-        display_name) or (None, None)."""
+        display_name) or (None, None); `ranked` puts the entry's index
+        (its priority) in front, `gated` False ignores `if` gates."""
+        none = (None, None, None) if ranked else (None, None)
         s = raw.strip()
         if not s:
-            return None, None
+            return none
         key = s[:-1].strip() if s.endswith(".") else s
         key = RUN_COUNT_TAG_RE.sub("", key).strip()  # drop "{2}" etc.
         if getattr(self, "_run_strip_tags", False):
@@ -7414,7 +7807,7 @@ class MudClient:
         # look_monster italics marker, which is unavailable because
         # setup_commands has not run since MIP died.
         if getattr(self, "_gmcp_room_seen", False)                 and kl not in getattr(self, "_gmcp_room_mob_names", {}):
-            return None, None
+            return none
         # GMCP said this is scenery, not a mob. The Blood Eagle ritual
         # scene is italic and sits in the mob-line slot, so only the wire
         # can tell them apart. A BLACKLIST, not a monster whitelist:
@@ -7423,13 +7816,46 @@ class MudClient:
         # you stand in the room, so this stays correct for the whole visit.
         # Empty set (3k, which has no GMCP at all) = behaviour unchanged.
         if kl in getattr(self, "_gmcp_room_items", ()):
-            return None, None
-        for match_l, target, contains in self._run_mobs:
-            if (match_l in kl) if contains else (kl == match_l):
-                return target, key
-        return None, None
+            return none
+        for i, m in enumerate(self._run_mobs):
+            match_l, target, contains = m[0], m[1], m[2]
+            if not ((match_l in kl) if contains else (kl == match_l)):
+                continue
+            if gated and len(m) > 3 and m[3] and not self._run_gate_ok(m[3]):
+                continue
+            return (i, target, key) if ranked else (target, key)
+        return none
 
-    def _run_scan_mob(self):
+    def _run_gate_ok(self, cond):
+        """A mob entry's `if` gate, e.g. "blur_n>=3", against self.vars.
+        An unknown var reads as 0: 3s prints the blur count only in a
+        fight, so "unknown fails every gate" would never fight and never
+        learn it. Said once per run so it is not silent."""
+        if not cond:
+            return True
+        m = RUN_GATE_RE.match(cond)
+        if not m:
+            return False
+        var, op, n = m.group(1), m.group(2), int(m.group(3))
+        val = self.vars.get(var)
+        if val is None:
+            if not getattr(self, "_run_gate_warned", False):
+                self._run_gate_warned = True
+                self.write_local(f"[run] {var} unknown yet - reading it as "
+                                 "0 until the mud shows it.", "#cc9933")
+            val = 0
+        return {">=": val >= n, "<=": val <= n, "==": val == n,
+                ">": val > n, "<": val < n}[op]
+
+    def _run_before_cmds(self, target):
+        """The `before` commands of the mob entry that kill keyword came
+        from (e.g. `blur` ahead of Otyg), or []."""
+        for m in self._run_mobs:
+            if m[1] == target and len(m) > 4 and self._run_gate_ok(m[3]):
+                return list(m[4])
+        return []
+
+    def _run_scan_mob(self, gated=True):
         """The whitelisted mob seen in this room since the last step, as
         (target_keyword, display_name) or (None, None).
 
@@ -7442,23 +7868,30 @@ class MudClient:
         60. Latching on arrival makes the window size irrelevant; the sweep
         below stays as a fallback so this can only ever find MORE than it
         used to."""
+        # The `mobs` list order is a priority, so every source is ranked
+        # rather than first-found: Room.Contents listed five recruits
+        # before two guards (room 149), and Otyg beside a recruit (205).
+        # Ties keep the old preference: latch, then GMCP, then text.
+        # The latch is matched ungated on arrival, so re-match it here.
+        best = (None, None, None)
         if self._run_mob_latch:
-            return self._run_mob_latch
+            best = self._run_match_mob_line(self._run_mob_latch[1],
+                                            gated=gated, ranked=True)
         # GMCP's monster list, which arrives with the room and BEFORE any
         # text - this is what lets the bot act without waiting for the
         # display. Kept honest across kills by gmcp_room_death; scenery
         # never reaches it, because Room.Contents types the Blood Eagle
         # ritual scene as an `item`.
         names = getattr(self, "_gmcp_room_mob_names", {})
-        for name in getattr(self, "_gmcp_room_monsters", {}):
-            target, _key = self._run_match_mob_line(name)
-            if target:
-                return target, names.get(name, name)
-        for raw in self._run_lines:
-            target, key = self._run_match_mob_line(raw)
-            if target:
-                return target, key
-        return None, None
+        cands = [(n, names.get(n, None))
+                 for n in getattr(self, "_gmcp_room_monsters", {})]
+        cands += [(raw, None) for raw in self._run_lines]
+        for raw, display in cands:
+            i, target, key = self._run_match_mob_line(raw, gated=gated,
+                                                      ranked=True)
+            if target and (best[0] is None or i < best[0]):
+                best = (i, target, display or key)
+        return best[1], best[2]
 
     def _run_held(self):
         """Why movement is held right now, or "" if it is not.
@@ -7542,10 +7975,12 @@ class MudClient:
         non-party player (look_player underline marker) so Run cedes the room
         - the same skip behaviour Bot/Hunt have. On a MUD without the asets
         (e.g. 3k) there's no marker, so skip_phrases is the cross-mud fallback."""
+        self._run_prompt_line(clean)
         self._run_lines.append(clean)
         self._run_lines = self._run_lines[-60:]
         if self._run_mob_latch is None:          # survives the 60-line window
-            _t, _n = self._run_match_mob_line(clean)
+            # ungated: the `if` gate is read at scan time, not arrival
+            _t, _n = self._run_match_mob_line(clean, gated=False)
             if _t:
                 self._run_mob_latch = (_t, _n)
         # A `find` bot walks its route watching for one phrase - the 3k TV
@@ -7630,6 +8065,7 @@ class MudClient:
         return None
 
     def _run_send_step(self, step):
+        owed = 0
         for cmd in step.split(";"):
             cmd = cmd.strip()
             if not cmd:
@@ -7642,6 +8078,28 @@ class MudClient:
                 self.client_command(cmd)
             else:
                 self.send_line(cmd)
+                owed += 1
+        self._run_prompts_owed = owed   # one prompt line per mud command
+
+    def _run_prompt_line(self, clean):
+        """A bare prompt LINE ('>') ends the room display - tintin's `^>$`.
+
+        3k has no GMCP and its prompt is newline-terminated, so neither
+        Room.Contents nor a protocol "prompt" event ever releases the room
+        wait there; without this run_move_ms is the pace. Movement waits
+        only, one prompt per command sent, and a prompt with no text since
+        the step is a stale one from an earlier command."""
+        if not (getattr(self, "_run_waiting_room", False)
+                and getattr(self, "_run_expect_room", False)
+                and not getattr(self, "_run_room_ready", False)):
+            return
+        if clean.strip() != str(self.setting("run_prompt_line", ">")):
+            return
+        if not any(ln.strip() for ln in self._run_lines):
+            return
+        self._run_prompts_owed = getattr(self, "_run_prompts_owed", 1) - 1
+        if self._run_prompts_owed <= 0:
+            self._run_on_prompt()
 
     def _run_tally_met(self):
         """Fast run whose counted requirements are already satisfied."""
@@ -7841,9 +8299,15 @@ class MudClient:
                 # A player seen since the first kill (their line landed
                 # late) means stop poking at a mob that may be theirs.
                 target, _name = (None, None) if self._run_room_blocked() \
-                    else self._run_scan_mob()
-                if target:
-                    self.send_line(f"kill {target}")     # re-poke; cheap if dead
+                    else self._run_scan_mob(gated=False)
+                # Ungated above: the blur just spent can gate a lone guard
+                # out before the fight registers - it is still there.
+                if target:      # re-poke the CHOSEN mob; cheap if dead.
+                    # A blur sent before the kill can flip the gate to
+                    # recruits mid-grace - the guard fight still stands.
+                    target = getattr(self, "_run_kill_target", None) \
+                        or target
+                    self.send_line(f"kill {target}")
                 self._run_reschedule(self._run_settle_s()); return
             self._run_killing = False                    # whiffed - move on
         if time.time() - self._run_combat_end < self._run_postcombat_s() \
@@ -7887,6 +8351,9 @@ class MudClient:
                     self._run_killing = True
                     self._run_engaged = False
                     self._run_kill_start = time.time()
+                    self._run_kill_target = target
+                    for c in self._run_before_cmds(target):  # e.g. blur
+                        self.send_line(c)
                     self.send_line(f"kill {target}")
                     self._run_reschedule(self._run_settle_s()); return
         # A fast run stops sweeping the moment it holds everything the
@@ -8108,6 +8575,7 @@ class MudClient:
         self._explore_area_id = None
         self._explore_area_name = "?"
         self._explore_tried = set()
+        self._explore_fence = set()
         self._explore_recharted = set()
         self._explore_flagged = set()
         self._explore_rated_tried = set()
@@ -8159,14 +8627,15 @@ class MudClient:
         self._explore_phase = "return"
         cur, s = self._sql_cur_vnum, self._explore_return_to
         plan = None
-        edges = self.mapdb.find_path(cur, s) if cur != s else []
+        edges = (self.mapdb.find_path(cur, s, self._explore_fence)
+                 if cur != s else [])
         if edges is not None:
             plan = [c for e in edges for c in self._edge_cmds(e)]
         elif self._explore_return_cmd:
             # asymmetric entry (no charted edge home): walk back to the entry
             # room, then the given return command (e.g. 'out') hops to start.
             entry_room = self._chartwalk_entry_room()
-            back = (self.mapdb.find_path(cur, entry_room)
+            back = (self.mapdb.find_path(cur, entry_room, self._explore_fence)
                     if entry_room is not None else None)
             if back is not None:
                 plan = [c for e in back for c in self._edge_cmds(e)]
@@ -8336,6 +8805,23 @@ class MudClient:
                 f"[explore] running '{self._explore_area_name}' - "
                 f"{n} stub(s) left. Explore off to stop.", "#cc9933")
             return
+        bits = a.split()
+        if bits[:1] == ["fence"]:
+            # `Explore fence <dir>...`: never take these exits from THIS room
+            # (like Hunt's Fence) - not probed, not routed through.
+            v = self._sql_cur_vnum
+            dirs = bits[1:]
+            here = ([e["direction"] for e in self.mapdb.iter_exits(v)]
+                    if v is not None and self.mapdb is not None else [])
+            bad = [d for d in dirs if d not in here]
+            if not dirs or bad:
+                self.write_local(
+                    "Usage: Explore fence <dir> [<dir>...] - exits of this "
+                    f"room. Here: {', '.join(here) or '(none charted)'}",
+                    "#cc6666")
+                return
+            self._explore_start(fence={(v, d) for d in dirs})
+            return
         self._explore_start()
 
     def _explore_stub_count(self):
@@ -8346,9 +8832,10 @@ class MudClient:
             return 0
         return sum(1 for r in self.mapdb.stubs_in_area(self._explore_area_id)
                    if r["direction"] in self.CARDINAL_DIRS
-                   and (r["from_vnum"], r["direction"]) not in self._explore_tried)
+                   and (r["from_vnum"], r["direction"]) not in self._explore_tried
+                   and (r["from_vnum"], r["direction"]) not in self._explore_fence)
 
-    def _explore_start(self):
+    def _explore_start(self, fence=None):
         if self.map_backend != "sqlite" or self.mapdb is None:
             self.write_local("[explore] needs the sqlite map backend.",
                              "#cc6666")
@@ -8361,12 +8848,14 @@ class MudClient:
         area_id = self._bot_area_of(v)
         if area_id is None:
             self.write_local("[explore] this room has no charted area - can't "
-                             "scope. Chart it first.", "#cc6666")
+                             "scope. Chart it first (on the overland: "
+                             "Mapoverland <name>).", "#cc6666")
             return
         self._explore_on = True
         self._explore_area_id = area_id
         self._explore_area_name = self._area_name(area_id)
         self._explore_tried = set()
+        self._explore_fence = set(fence or ())
         self._explore_recharted = set()
         self._explore_flagged = set()
         self._explore_rated_tried = set()
@@ -8389,8 +8878,14 @@ class MudClient:
             f"[explore] auto-charting '{self._explore_area_name}' - "
             f"{self._explore_start_n} open stub(s) (cardinal/ordinal only). "
             "Walks + probes each via the chart gate, then returns to this room. "
-            "Explore off to stop. (Pauses in combat, stops on deadman; "
+            "Explore off to stop. (Pauses in combat unless Toggle "
+            "ignorecombat; stops on deadman; "
             "supervise it.)", "#66cc66")
+        if self._explore_fence:
+            self.write_local(
+                "[explore] fenced off from this room: "
+                + ", ".join(sorted(d for _, d in self._explore_fence))
+                + " - never probed or walked through.", "#66cc66")
         self._explore_audit_fix()       # correct any mischarts up front
         self._explore_flag_review()     # surface non-cardinal stubs up front
         self._explore_reschedule(0.6)
@@ -8453,14 +8948,14 @@ class MudClient:
         # eligible stub by precomputed hop count - was a find_path (Dijkstra)
         # PER stub, which on a big 8-way grid ran tens of thousands of SQL
         # queries on the UI thread each pass and froze the client.
-        dist, prev = self.mapdb.paths_from(cur)
+        dist, prev = self.mapdb.paths_from(cur, self._explore_fence)
         best = None
         best_d = None
         for row in self.mapdb.stubs_in_area(self._explore_area_id):
             if row["direction"] not in self.CARDINAL_DIRS:
                 continue
             key = (row["from_vnum"], row["direction"])
-            if key in self._explore_tried:
+            if key in self._explore_tried or key in self._explore_fence:
                 continue
             fv = row["from_vnum"]
             d = 0 if fv == cur else dist.get(fv)
@@ -8589,13 +9084,15 @@ class MudClient:
         cur = self._sql_cur_vnum
         # ONE shortest-path tree, nearest candidate by precomputed hop count -
         # same shape as _explore_next_stub (was a find_path per candidate).
-        dist, prev = self.mapdb.paths_from(cur)
+        dist, prev = self.mapdb.paths_from(cur, self._explore_fence)
         best = None
         best_d = None
         seen = set()
         for r in self.mapdb.unrated_frontier(self._explore_area_id):
             t = r["to_vnum"]
             if r["direction"] not in self.CARDINAL_DIRS:
+                continue
+            if (r["from_vnum"], r["direction"]) in self._explore_fence:
                 continue
             if t in self._explore_rated_tried or t in seen:
                 continue
@@ -8679,7 +9176,7 @@ class MudClient:
                 and self._explore_rating is None \
                 and self._explore_phase != "return":
             self._explore_stop("charting turned off"); return  # user toggled off
-        if self.in_combat:
+        if self.in_combat and not self.chart_ignore_combat:
             self._explore_reschedule(1.0); return   # never walk off mid-fight
         if self._sql_cur_vnum is None or not self._explore_gate_idle():
             self._explore_reschedule(0.4); return   # let the gate settle
@@ -8817,7 +9314,8 @@ class MudClient:
                             if self.map_backend == "sqlite"
                             else self.rating_capture(clean)))
                     gagged = swallowed or (
-                        (kind == "line") and self.is_gagged(clean))
+                        (kind == "line") and (self.is_gagged(clean)
+                                              or self.ignore_line(clean)))
                     if not gagged:
                         self.write_spans(
                             highlight_spans(spans, clean, self.highlights)
@@ -8871,13 +9369,26 @@ class MudClient:
                             self.viking_scan_line(clean)
                             self._vtradeprices_scan_line(clean)
                             self._bands_scan_line(clean)
+                            self._caps_scan_line(clean)
                             self._missionlist_scan_line(clean)
                             self._vnlist_scan_line(clean)
+                            self._herds_scan_line(clean)
                         self._bab_resolve(clean)
+                        self._satchel_scan_line(clean)
+                        if clean.startswith("-~["):
+                            if craft.scan_line(self.craft_state["text"],
+                                               clean):
+                                self._craft_dirty = True
+                        elif clean.startswith("You ") and self._kill_pending:
+                            killlog.scan_line(self._kill_pending, clean)
                         self.track_combat_line(clean)
+                        self._vocab_refused(clean)
+                        self._ascended_scan_line(clean)
                         if self.map_backend == "sqlite":
                             self.vscan_scan_line(clean)
                             self._glance_scan_line(clean)
+                        else:
+                            self._mapfind_scan_line(clean)
                         self._merc_scan_line(clean)
                         if (self._bot_on or self._run_on or self._chaossea_on
                                 or self._cube_on):
@@ -8987,7 +9498,10 @@ class MudClient:
     # makes a capture possible, and nothing maps BBC's 24 positional fields
     # onto them until one exists. Unhandled packages dispatch to nothing and
     # are silent, so this cannot misfire in the meantime.
-    GMCP_ROOTS = ("Char 1", "Comm 1", "Mud 1", "Guild 1", "Room 1", "Merc 1")
+    # "Craft 1" is subscribed ahead of any handler, for a #gmcpraw capture of
+    # the rebuilt 3s crafting system (2026-11-16).
+    GMCP_ROOTS = ("Char 1", "Comm 1", "Mud 1", "Guild 1", "Room 1", "Merc 1",
+                  "Craft 1")
 
     # GMCP package -> the MIP tags it FULLY replaces. Both transports run at
     # once on 3s (confirmed 2026-08-30), so without this every chat line
@@ -9038,6 +9552,11 @@ class MudClient:
                         "sokra": "gp2", "sokra_max": "gp2max"},
     }
 
+    # The first packets after every connect are kept so `#raw login` can
+    # save the login snapshot, which arrives before anything can be typed.
+    GMCP_LOGIN_KEEP = 5000
+    _gmcp_login_buf = None
+
     def _gmcp_subscribe(self):
         """The server offered option 201 and we accepted. Announce ourselves
         and subscribe. Only "Char 1" for now - encumbrance is a Char.Vitals
@@ -9045,6 +9564,7 @@ class MudClient:
         is wired up at all. Roots pull every package beneath them."""
         if not self.conn:
             return
+        self._gmcp_login_buf = []
         self.conn.send_gmcp('Core.Hello { "client": "katmud", '
                             '"version": "1.0" }')
         roots = ", ".join('"' + r + '"' for r in self.GMCP_ROOTS)
@@ -9058,6 +9578,9 @@ class MudClient:
         Dispatches to gmcp_<package_lowercased_with_underscores>. A
         malformed or unexpected body must never take the connection down -
         this runs on every packet - hence the guards."""
+        buf = self._gmcp_login_buf
+        if isinstance(buf, list) and len(buf) < self.GMCP_LOGIN_KEEP:
+            buf.append(msg)
         if self.gmcpraw:
             self.gmcpraw_buf.append(msg)
             self.write_local("GMCP> " + msg, "#55aacc")
@@ -9252,10 +9775,8 @@ class MudClient:
         # psummon rules and the elemental evoke-age live, so with MIP gone
         # none of them ran at all on 3s and psummon simply stopped firing.
         #
-        # Fired from HERE and nowhere else on the GMCP side: Char.Vitals is
-        # the closest analogue to FFF's per-round vitals packet and arrives
-        # reliably every round, while firing from Char.Combat as well would
-        # run the rules twice a round.
+        # NOT a per-round packet: Char.Vitals only arrives when hp/sp/enc
+        # change, so gmcp_char_combat fires the hook too (see there).
         #
         # NOTE Char.Vitals arrives BEFORE Char.Combat in every capture, so
         # `enemycond` is one packet stale at hook time. Harmless - rule 1
@@ -9576,6 +10097,9 @@ class MudClient:
         name = str(data.get("name") or "").strip().lower()
         if not name:
             return
+        if data.get("npc"):
+            self._kill_start(str(data["name"]).strip(),
+                             str(data.get("killer") or ""))
         n = self._gmcp_room_monsters.get(name)
         if n is None:
             return          # never counted it (walked in mid-fight, etc.)
@@ -9778,6 +10302,21 @@ class MudClient:
         if self.monk.get("peace_level") != old_peace:
             self.update_info()
 
+    def _angel_status(self):
+        """GXP to the next station and Soul Charge on the bar under the
+        hpbars, in place of the connection text."""
+        parts = []
+        if self.angel_gxp is not None:
+            nxt = (f" to station {self.angel_glvl + 1}"
+                   if self.angel_glvl else "")
+            parts.append(f"GXP: {self.angel_gxp:.2f}%{nxt}")
+        if self.angel_soul is not None:
+            parts.append(f"Soul Charge: {self.angel_soul:g}%")
+        line = "    ".join(parts)
+        if line != self._angel_line:
+            self._angel_line = line
+            self.show_status()
+
     def _jugger_update(self, upd):
         """Juggernaut prompt / Guild.State / Guild.Info fields: Stim and
         Heat on the gp1/gp2 bars, the rest on the status line."""
@@ -9969,12 +10508,17 @@ class MudClient:
             return
         # Angel `gxp` = % to the next station (gs's GXP:, unrounded). It
         # moves every packet, so redraw only when the shown 2dp changes.
+        # `soul` = Soul Charge, sent alone or alongside gxp (2026-10-10).
         if isinstance(data, dict) and self.guild.lower() == "angels":
             gxp = data.get("gxp")
             if isinstance(gxp, (int, float)) and \
                     round(gxp, 2) != self.angel_gxp:
                 self.angel_gxp = round(gxp, 2)
                 self.update_info()
+            soul = data.get("soul")
+            if isinstance(soul, (int, float)):
+                self.angel_soul = soul
+            self._angel_status()
             return
         if isinstance(data, dict) and self.guild.lower() == "monks":
             self._monk_gmcp(data)
@@ -10028,16 +10572,49 @@ class MudClient:
             self.vars["reset"] = pct
             # No _necro_autostatus() here: repower_pct cannot change worth,
             # protection or veil, so the auto-commands have nothing to act
-            # on. The prompt and hpbar paths stay their only triggers.
+            # on. Those fields' own packets (below) trigger them.
             self.necro_status = necro.format_status_bar(self.vars)
             self.show_status()
             self.update_info()
+        # The 2026-11 feed (logs/gmcp_login_20261126_015425.log) carries the
+        # Status fields MIP's hpbar used to - their only source on 3s now
+        # that MIP is gone and the text prompt may not be on.
+        status = False
+        if isinstance(data.get("worth"), int):
+            self.vars["worth"] = data["worth"]
+            status = True
+        for k in ("protection", "veil"):
+            if isinstance(data.get(k), int):
+                self.vars[k] = bool(data[k])
+                status = True
+        if isinstance(data.get("teleports"), int):
+            self.vars["tport"] = (f"{data['teleports']}/"
+                                  f"{data.get('teleports_max', '?')}")
+            status = True
+        if isinstance(data.get("glamors"), int):
+            self.vars["glamor_left"] = data["glamors"]
+            if isinstance(data.get("glamors_max"), int):
+                self.vars["glamor_max"] = data["glamors_max"]
+            status = True
+        if status:
+            self._necro_autostatus()
+            self.necro_status = necro.format_status_bar(self.vars)
+            self.show_status()
+            self.update_info()
+        npmax = data.get("np_max")
+        if isinstance(npmax, int):
+            self._gmcp_max_keys.add("gp1")      # stated: no high-water guess
+            if self.vitals_max.get("gp1") != npmax:
+                self.vitals_max["gp1"] = npmax
+                self._maxes_dirty = True
         np = data.get("np")
         if isinstance(np, int):
             self.vitals["gp1"] = np
-            if np > self.vitals_max.get("gp1", 0):
+            if (np > self.vitals_max.get("gp1", 0)
+                    and "gp1" not in self._gmcp_max_keys):
                 self.vitals_max["gp1"] = np
                 self._maxes_dirty = True
+        if isinstance(np, int) or isinstance(npmax, int):
             self.update_vitals()
         reagents = necro.gmcp_reagents(data.get("reagents"))
         if reagents:
@@ -10092,6 +10669,26 @@ class MudClient:
         instead of waiting for the player to type `inv`."""
         if not isinstance(data, dict) or self.guild.lower() != "necromancers":
             return
+        # The raised follower. 3s lists it in Room.Contents as a plain
+        # monster ("Zcorl the Grimare") and Fence killed one, so its name is
+        # kept for _bot_name_hostile. Wire (logs/gmcp_20261126_024458.log):
+        # "A grimare" when raised, "Zcorl (grimare)" once named. Gone on
+        # follower_state "none", or a full snapshot that names no follower.
+        name = data.get("follower_name")
+        if isinstance(name, str) and name.strip():
+            shown = re.sub(r"\s*\(.*\)\s*$", "", name).strip()
+            self._necro_follower = shown.lower()
+            self.vars["follower"] = shown
+            self.update_info()
+        elif data.get("follower_state") == "none" or data.get("full"):
+            self._necro_follower = ""
+            self.vars.pop("follower", None)
+            self.vars.pop("follower_corpses", None)
+            self.update_info()
+        fc = data.get("follower_corpses")
+        if isinstance(fc, int) and self.vars.get("follower_corpses") != fc:
+            self.vars["follower_corpses"] = fc
+            self.update_info()
         n = data.get("corpses")
         if isinstance(n, int) and self.necro_counts.get("corpses") != n:
             self.necro_counts["corpses"] = n
@@ -10276,6 +10873,13 @@ class MudClient:
             nxt = (data.get("voyage") or {}).get("next_move_in")
             if isinstance(nxt, (int, float)):
                 self._voyage_due = time.time() + nxt if nxt > 0 else None
+        # The rotating roster and landmark list name their window on the
+        # sweep's first page and send the rows on later ones.
+        for k in ("hird_from", "landmark_chunk"):
+            if k in data:
+                self._viking_gmcp_window[k] = data[k]
+            elif k in self._viking_gmcp_window:
+                data = dict(data, **{k: self._viking_gmcp_window[k]})
         upd = viking.gmcp_bbe_values(pkg, data)
         rows = viking.gmcp_bbe_rows(pkg, data)
         page, pages = data.get("page"), data.get("pages")
@@ -10372,7 +10976,7 @@ class MudClient:
         left = max(0, int(due - now)) if due else None
         return viking.voyage_line(self.viking_state, next_in=left)
 
-    def _stash_rounds(self):
+    def _stash_rounds(self, enemy=None):
         """A fight is over: zero the counter, keeping the count for the pane.
 
         The mud sends its fight-over packet BEFORE the killing-blow text -
@@ -10390,7 +10994,41 @@ class MudClient:
         """
         if self.rounds:
             self._rounds_at_end = self.rounds
+            enemy = self.vitals.get("enemy") if enemy is None else enemy
+            self._carry_rounds(enemy, self.rounds)
+            self._stash_enemy = str(enemy or "").strip().lower()
+            self._stash_at = time.time()
         self.rounds = 0
+
+    # A fight this long is remembered when you walk away from it.
+    CARRY_MIN_ROUNDS = 10
+
+    def _carry_rounds(self, enemy, n):
+        """A fight with `enemy` stopped after n rounds. Leaving the room
+        ends it as far as the mud is concerned, and the next visit starts
+        again from round 1, so a fight of CARRY_MIN_ROUNDS or more (or one
+        already remembered) is added to _round_carry[name] for
+        shown_rounds and the kill record. By name only: Char.Combat carries
+        no mob id, so same-named mobs share it.
+
+        This runs for a KILL too (the fight-over packet lands 2-8 lines
+        before the kill text); the kill line pops it again. Skipped for the
+        mob that just died, should its kill text have come first."""
+        key = str(enemy or "").strip().lower()
+        if len(key) < 2 or not n:
+            return
+        if key not in self._round_carry and n < self.CARRY_MIN_ROUNDS:
+            return
+        if key == self._last_kill_name and \
+                time.time() - self._last_kill_at <= self.POSTMORTEM_S:
+            return
+        self._round_carry[key] = self._round_carry.get(key, 0) + n
+
+    def shown_rounds(self):
+        """The topbar's count: this fight plus any remembered earlier ones
+        on the same mob. self.rounds alone is what psummon reads."""
+        key = str(self.vitals.get("enemy") or "").strip().lower()
+        return self._round_carry.get(key, 0) + self.rounds
 
     def gmcp_char_combat(self, data):
         """Char.Combat ends every fight with one empty snapshot (attacker "",
@@ -10443,6 +11081,7 @@ class MudClient:
             # Same snapshot re-arms the elementals' once-per-fight evoke.
             self.call_hook("evoke_age_rearm")
             self._stash_rounds()
+            self._party_fight = False
             self._combat_start_fired = False
             self._combat_if_fired = set()
             # Now that this handler POPULATES the bar it is the only thing
@@ -10454,10 +11093,21 @@ class MudClient:
             self.update_info()
             return
         if str(data.get("target") or "") != "you":
-            # gmcp.txt: target is the literal "you" when it is you,
-            # "otherwise that victim's name". Every frame in the capture is
-            # "you", so the other case is UNOBSERVED - ignore it rather than
-            # paint someone else's fight onto this player's bar.
+            # Party fight: target is whoever the mob is hitting (the tank,
+            # full title), attacker/attacker_hp is still the mob you are
+            # fighting (logs/gmcp_20261007_003114.log). Feed the bar only -
+            # whether these frames ever arrive for a fight you are NOT in is
+            # unobserved, so they do not arm in_combat or touch rounds.
+            # They DO start the kill recorder's fight clock and let the
+            # gentech hpbar count rounds: with the
+            # mob on a companion, nothing else says a fight is on.
+            self._party_fight = True
+            self.vitals["enemy"] = str(data["attacker"])
+            hp = data.get("attacker_hp")
+            if isinstance(hp, (int, float)):
+                self.vitals["enemycond"] = hp
+            self.update_vitals()
+            self.update_info()
             return
         attacker = str(data["attacker"])
         if attacker != str(self.vitals.get("enemy") or ""):
@@ -10468,18 +11118,20 @@ class MudClient:
             # fresh enemy) then fires a psummon on round ONE. The FFF
             # handler guarded exactly this; the guard has to live on
             # whichever transport supplies `enemy`.
+            self._carry_rounds(self.vitals.get("enemy"), self.rounds)
             self.rounds = self._rounds_at_end = 0
         # The round count of last resort. Without FFF
         # (3s) and without the paid `numbers` perk's damage line, nothing
         # else counts rounds, and every kill read 0. This is the
         # ATTACKER's fight duration, not yours - accepted because there is
         # no better source. Vikings have one (Guild.State.encounter, see
-        # _viking_gmcp), so they keep it. psummon is safe either way: it
+        # _viking_gmcp), so they keep it; so does gentech (the hpbar prints
+        # once a round, gentech_scan_line). psummon is safe either way: it
         # counts CHANGES of self.rounds, never its value.
         r = data.get("rounds")
         if (isinstance(r, int) and not self._fff_combat
                 and not self._dmg_line_seen
-                and self.guild.lower() != "vikings"):
+                and self.guild.lower() not in ("vikings", "gentech")):
             self.rounds = r
         self.vitals["enemy"] = attacker
         hp = data.get("attacker_hp")
@@ -10512,6 +11164,18 @@ class MudClient:
         # fight with ZERO of them against 92 Char.Combat packets, so the
         # stale check released a live fight 53 times, once a round.
         self._last_damage_t = time.time()
+        # The per-round beat for on_vitals (psummon, evoke age). Char.Vitals
+        # is a CHANGE feed: logs/din-20261010.log has 112 Char.Combat
+        # packets against 6 Char.Vitals, none inside a fight - Cerberus ran
+        # to round 50 at a constant HP and the psummon rules were never
+        # evaluated. This packet arrives every round something is attacking
+        # you and stops when the fight does.
+        self.call_hook("on_vitals", dict(self.vitals))
+        # The only round beat on 3s (no FFF, no damage line without the
+        # numbers perk) - so `Combat if` never fired there. Once-per-fight
+        # is kept by _combat_if_fired, so the other beats calling it too
+        # is harmless.
+        self._try_combat_if()
         self.update_vitals()
         self.update_info()
 
@@ -10546,6 +11210,8 @@ class MudClient:
         talker = str(data.get("talker") or "")
         prefix = str(data.get("prefix") or "")
         outgoing = bool(data.get("outgoing"))
+        if self.is_ignored(talker):
+            return
         if prefix:
             line = (prefix + " " + text).strip()
         elif talker:
@@ -10579,6 +11245,8 @@ class MudClient:
         elif ev == "DISCONNECTED":
             self.stat1 = self.stat2 = ""
             self.viking_spells = ""
+            self._round_carry = {}      # remembered fights end with the session
+            self._vocab_save()
             self.set_status("disconnected")
             self.write_local("*** Disconnected ***", "#cc6666")
         elif ev == "GMCP_ON":
@@ -10710,6 +11378,15 @@ class MudClient:
             upd.pop("gp1max", None)
         self.vitals.update(upd)
         self._raise_seen_max(upd)
+        if "enemy" in upd:
+            self._fff_enemy = str(upd["enemy"] or "")
+        elif ("enemycond" in upd and not self.vitals.get("enemy")
+              and len(self._fff_enemy) > 1):
+            # The kill line blanked vitals["enemy"], but the mud's K never
+            # changed: a same-named next mob in the room attacks with no K
+            # resent (FFF is delta), just `N~27~L~100`. An L only comes with
+            # a live mob, so it restores the name; a bare N must not.
+            self.vitals["enemy"] = upd["enemy"] = self._fff_enemy
         if self.guild.lower() == "necromancers" and "gp2" in upd:
             # 3k necros have no 2nd guild pool; the FFF G field (parsed as gp2)
             # carries the guild RESET % instead. 3k sends no hpbar1 I-field
@@ -10733,9 +11410,10 @@ class MudClient:
                 # A new fight inherits neither the count nor the stash: a mob
                 # killed before a single round ticks must read 0, not the
                 # previous fight's total.
+                self._carry_rounds(prev_enemy, self.rounds)
                 self.rounds = self._rounds_at_end = 0
             else:
-                self._stash_rounds()
+                self._stash_rounds(prev_enemy)
         if "round" in upd:
             self._fff_combat = True
             # Only let a round tick touch rounds/in_combat if we actually
@@ -10862,6 +11540,9 @@ class MudClient:
         parts = data.split("~")
         chan = parts[0] if parts else "?"
         text = parts[-1] if parts else data
+        # CAA = chan~Chan~talker~text, e.g. "shout~Shout~Pest~Pest shouts: hi"
+        if len(parts) > 3 and self.is_ignored(parts[2]):
+            return
         line = f"[{chan}] {text}"
         if self.chat_is_gagged(line):
             return
@@ -10913,7 +11594,12 @@ class MudClient:
             self._render_tell(nm, tx, incoming=not f)
 
     def _render_tell(self, name, text, incoming=True):
-        line = (f"{name} tells you: {text}" if incoming
+        # Filtered here, not in mip_tell: an ignored player's packet must
+        # still be queued and consumed by its plain line, or _bab_resolve
+        # pairs the next tell's line with the wrong packet.
+        if self.is_ignored(name):
+            return
+        line =(f"{name} tells you: {text}" if incoming
                 else f"You tell {name}: {text}")
         if incoming:
             play_sound(self.setting("tell_sound", "beep"))
@@ -10995,7 +11681,7 @@ class MudClient:
         parts = data.split("~")
         name = parts[1] if len(parts) > 2 else (parts[0] if parts else "")
         text = parts[-1] if parts else data
-        if self.chat_is_gagged(text):
+        if self.is_ignored(name) or self.chat_is_gagged(text):
             return
         if text[:4].lower() == "you ":
             line = "You" + text[3:]
@@ -11249,17 +11935,50 @@ class MudClient:
         self.vperf_stats = {}
 
     def _viking_raise_with_main(self, event=None):
-        """Anchor the Viking status window to the main window: when the main
-        window gains focus (the user clicked it), lift the status window too
-        so both surface together. lift() doesn't move keyboard focus, so the
-        main window stays active."""
+        """Anchor every popup to the main window: when the main window
+        gains focus (the user clicked it), lift each open popup too so they
+        surface together. lift() doesn't move keyboard focus, so the main
+        window stays active. Bound once in build_ui, so any new popup is
+        covered without registering it."""
         if event is not None and event.widget is not self.root:
             return                      # ignore child-widget focus churn
-        if self.viking_win is not None and self.viking_win.winfo_exists():
+        for win in self.root.winfo_children():
             try:
-                self.viking_win.lift()
+                if isinstance(win, tk.Toplevel) and \
+                        win.state() == "normal":
+                    win.lift()
             except tk.TclError:
                 pass
+
+    def _track_popup(self, win, key):
+        """Every popup reopens at its last size and place (per character,
+        as `<key>_geometry`) and saves it when it goes away - closed by
+        any route, or with the client quitting."""
+        saved = self._win_state(key + "_geometry")
+        if saved:
+            try:
+                win.geometry(saved)
+            except tk.TclError:
+                pass
+        last = {}
+
+        def moved(event):
+            if event.widget is win:
+                try:
+                    if win.state() == "normal":   # not while minimized
+                        last["g"] = win.geometry()
+                except tk.TclError:
+                    pass
+
+        def gone(event):
+            if event.widget is win and last:
+                try:
+                    self._save_win_state(**{key + "_geometry": last["g"]})
+                except (OSError, ValueError):
+                    pass
+
+        win.bind("<Configure>", moved, add="+")
+        win.bind("<Destroy>", gone, add="+")
 
     def open_help_window(self):
         """Detached, scrollable panel showing the same HELP_TEXT that
@@ -11272,6 +11991,7 @@ class MudClient:
         win.title("KatMUD Command Help")
         win.configure(bg="#0c0c12")
         win.geometry("760x780")
+        self._track_popup(win, "help")
         txt = tk.Text(win, bg="#101014", fg="#cccccc", wrap="none",
                       font=self.small_font, padx=8, pady=6,
                       insertbackground="#cccccc")
@@ -11305,6 +12025,7 @@ class MudClient:
             on_close=self._elem_closed,
             geometry=self._win_state("elemental_geometry"),
             topmost=self._win_state("elemental_topmost"))
+        self._track_popup(self.elem_win, "elemental")
         self._refresh_elem_win()
         self._save_win_state(elemental_open=True)
 
@@ -11339,6 +12060,7 @@ class MudClient:
             on_close=self._blade_closed,
             geometry=self._win_state("bladesinger_geometry"),
             topmost=self._win_state("bladesinger_topmost"))
+        self._track_popup(self.blade_win, "bladesinger")
         self._refresh_blade_win()
         self._save_win_state(bladesinger_open=True)
 
@@ -11354,6 +12076,216 @@ class MudClient:
         except (OSError, ValueError, tk.TclError):
             pass
         self.blade_win = None
+
+    # ---- kill recorder: one line per kill in logs/kills.tsv (killlog.py) ----
+    KILLS_FILE = os.path.join(paths.LOGS_DIR, "kills.tsv")
+
+    def _kill_start(self, mob, killer):
+        cls = ""
+        try:
+            rows = [r for r in self.mapdb.mobs_by_name(mob)
+                    if r["name"].lower() == mob.lower()
+                    and r["class"] is not None]
+            if len({r["class"] for r in rows}) == 1:    # unambiguous only
+                cls = rows[0]["class"]
+        except Exception:
+            pass        # no map db, or an older schema: the class is optional
+        killlog.start(self._kill_pending, time.time(), mob, killer,
+                      self.rounds or self._rounds_at_end,
+                      mine=killer.lower() == str(self.character).lower(),
+                      mud=self.mud, character=self.character,
+                      area=self.gmcp_room_area or "",
+                      vnum=self.room_vnum or "", xp=self._xp_jump or "",
+                      secs=self._fight_secs() or "",
+                      **{"class": cls})
+        self._xp_jump = 0
+
+    def _fight_tick(self, now):
+        """Arm the fight clock on the first tick in combat; when combat ends
+        keep its length a few seconds, in case Room.Death lands after."""
+        if self.in_combat or self._party_fight:
+            if self._fight_t0 is None:
+                self._fight_t0 = now
+        elif self._fight_t0 is not None:
+            self._fight_end = (round(now - self._fight_t0), now)
+            self._fight_t0 = None
+
+    def _fight_secs(self):
+        """Seconds this kill's fight took, or None if no fight was timed.
+        The clock restarts at the death, so back-to-back aggro (no gap out
+        of combat) times each kill from the one before it."""
+        now = time.time()
+        if self._fight_t0 is not None:
+            secs = round(now - self._fight_t0)
+            self._fight_t0 = now
+            return secs
+        end = self._fight_end
+        self._fight_end = None
+        if end and now - end[1] <= killlog.HOLD_S:
+            return end[0]
+        return None
+
+    def gmcp_char_xp(self, data):
+        """Only the total is used. The kill award is one packet, sent just
+        before Room.Death, and dwarfs the per-round trickle around it - so
+        the biggest single gain since the last kill is that kill's XP."""
+        xp = data.get("xp") if isinstance(data, dict) else None
+        if not isinstance(xp, (int, float)):
+            return
+        if self._xp_seen is not None:
+            self._xp_jump = max(self._xp_jump, xp - self._xp_seen)
+        self._xp_seen = xp
+
+    def _kill_flush(self):
+        recs = killlog.due(self._kill_pending, time.time())
+        if recs:
+            try:
+                killlog.write(self.KILLS_FILE, recs)
+            except OSError as e:
+                self.write_local(f"[kills] could not write: {e}", "#cc6666")
+            if self.kill_win is not None and self.kill_win.winfo_exists():
+                self.kill_win.refresh()
+
+    def cmd_kills(self, arg):
+        """`#kills` this character's statistics; `#kills all` everyone's;
+        `#kills mobs [name]` kills grouped by mob and payout."""
+        recs = killlog.read(self.KILLS_FILE)
+        word, _, rest = arg.strip().partition(" ")
+        if word.lower() == "best":
+            self.open_kill_tracker(rest.strip().lower() == "all")
+            return
+        if word.lower() == "mobs":
+            lines = killlog.summary(recs, rest.strip())
+        else:
+            lines = killlog.report(
+                recs, None if word.lower() == "all" else self.character)
+        if not lines:
+            self.write_local("[kills] nothing recorded for that yet.",
+                             "#55aacc")
+            return
+        for ln in lines:
+            self.write_local(ln)
+
+    def open_kill_tracker(self, everyone=False):
+        """`#kills best [all]`: best XP a kill by area, this mud only."""
+        if self.kill_win is not None and self.kill_win.winfo_exists():
+            self.kill_win.destroy()     # reopen: `all` may have changed
+
+        def load():
+            return [r for r in killlog.read(self.KILLS_FILE)
+                    if r.get("mud") == str(self.mud) and (
+                        everyone or r.get("character", "").lower()
+                        == str(self.character).lower())]
+
+        self.kill_win = killwin.KillTracker(
+            self.root, load, lambda vnum: self.start_go(str(vnum)),
+            fonts={"mono": self.small_font, "mono_bold": self.small_bold},
+            on_close=self._kill_tracker_closed,
+            topmost=self._win_state("kills_topmost"))
+        self._track_popup(self.kill_win, "kills")
+
+    def _kill_tracker_closed(self):
+        try:
+            if self.kill_win is not None and self.kill_win.winfo_exists():
+                self._save_win_state(
+                    kills_topmost=bool(self.kill_win.topmost_var.get()))
+        except (OSError, ValueError, tk.TclError):
+            pass
+        self.kill_win = None
+
+    # ---- crafting: any guild, wherever the mud sends Craft.* (craft.py) ----
+    def _craft_feed(self, pkg, data):
+        prev = craft.snapshot(self.craft_state)
+        if craft.merge(self.craft_state, pkg, data):
+            self._craft_dirty = True
+            for key, msg in craft.packet_alerts(
+                    prev, craft.snapshot(self.craft_state)):
+                self._craft_alert(key, msg)
+
+    def gmcp_craft_statedata(self, data):
+        self._craft_feed("Craft.Statedata", data)
+
+    def gmcp_craft_infodata(self, data):
+        self._craft_feed("Craft.Infodata", data)
+
+    def gmcp_craft_skills(self, data):
+        self._craft_feed("Craft.Skills", data)
+
+    def gmcp_craft_jobs(self, data):
+        self._craft_feed("Craft.Jobs", data)
+
+    def gmcp_craft_structures(self, data):
+        self._craft_feed("Craft.Structures", data)
+
+    def _craft_alert(self, key, msg):
+        alerts = self.setting("craft_alerts") or {}
+        if not alerts.get(key, True):
+            return
+        self.write_local("[craft] " + msg, "#ffcc44")
+        if alerts.get("csound", False):
+            play_sound(self.setting("tell_sound", "beep"))
+
+    def _toggle_craft_alert(self, key):
+        alerts = dict(self.setting("craft_alerts") or {})
+        alerts[key] = not alerts.get(key, key != "csound")
+        self.set_setting("craft_alerts", alerts)
+        self.write_local(f"[{key} {'on' if alerts[key] else 'off'}]",
+                         "#44aaff")
+
+    def _craft_tick(self):
+        """Once a second: build-finished alerts off `due`, and the panel.
+        Packets only merge state; the panel redraws here, and only when its
+        lines differ, so a burst of Craft.* costs the text window nothing."""
+        for key, msg in craft.due_alerts(self.craft_state,
+                                         self._craft_announced, time.time()):
+            self._craft_alert(key, msg)
+        if self.craft_win is not None and self.craft_win.winfo_exists():
+            self.craft_win.update_state(self.craft_state)
+        if self._craft_dirty:
+            # logs/craft_snapshot.tsv: the same state as rows, for the
+            # crafting spreadsheet. At most once a second, only on a change.
+            self._craft_dirty = False
+            try:
+                craft.write_snapshot(
+                    self.CRAFT_SNAPSHOT,
+                    craft.snapshot_rows(self.craft_state, time.time(),
+                                        self.character))
+            except OSError:
+                pass        # e.g. the spreadsheet has the file locked
+
+    CRAFT_SNAPSHOT = os.path.join(paths.LOGS_DIR, "craft_snapshot.tsv")
+
+    def open_craft_status(self):
+        if self.craft_win is not None and self.craft_win.winfo_exists():
+            self.craft_win.deiconify()
+            self.craft_win.lift()
+            return
+        self.craft_win = craft.CraftStatus(
+            self.root,
+            fonts={"mono": self.small_font, "mono_bold": self.small_bold},
+            on_close=self._craft_closed,
+            geometry=self._win_state("craft_geometry"),
+            topmost=self._win_state("craft_topmost"),
+            all_realms=self._win_state("craft_all_realms"))
+        self._track_popup(self.craft_win, "craft")
+        self.craft_win.update_state(self.craft_state)
+        if self._viking_focus_bind is None:     # shared with the Viking window
+            self._viking_focus_bind = self.root.bind(
+                "<FocusIn>", self._viking_raise_with_main, add="+")
+        self._save_win_state(craft_open=True)
+
+    def _craft_closed(self):
+        try:
+            if self.craft_win is not None and self.craft_win.winfo_exists():
+                self._save_win_state(
+                    craft_geometry=self.craft_win.geometry(),
+                    craft_topmost=bool(self.craft_win.topmost_var.get()),
+                    craft_all_realms=bool(
+                        self.craft_win.all_realms_var.get()),
+                    craft_open=False)
+        except (OSError, ValueError, tk.TclError):
+            pass
+        self.craft_win = None
 
     def open_viking_status(self):
         if self.viking_win is not None and \
@@ -11379,8 +12311,10 @@ class MudClient:
                 "sell_pct": self.setting("trade_sell_pct"),
                 "band_pct": self.setting("trade_band_pct"),
                 "midgard_margin": self.setting("trade_midgard_margin")})
+        self._track_popup(self.viking_win, "viking")
         if getattr(self, "_vtrade_bands", None):
             self.viking_win.set_bands(self._vtrade_bands)
+        self.viking_win.raid_caps = getattr(self, "_raid_caps", {})
         self.viking_win.update_state(self.viking_state)
         if self.viking_skills:          # restore the last-read skill costs
             self.viking_win.set_vskills(self.viking_skills)
@@ -11400,12 +12334,8 @@ class MudClient:
                     viking_open=False)
         except tk.TclError:
             pass
-        if self._viking_focus_bind is not None:
-            try:
-                self.root.unbind("<FocusIn>", self._viking_focus_bind)
-            except tk.TclError:
-                pass
-            self._viking_focus_bind = None
+        # The <FocusIn> binding stays: the Crafting panel shares it, and the
+        # handler does nothing once no status window is open.
         self.viking_win = None
 
     # ------------------------------------------- viking map navigation
@@ -11853,6 +12783,10 @@ class MudClient:
         corpses and veil are NOT in this feed (text prompt only). Caller
         runs update_info."""
         p = necro.parse_hpbar(stripped)
+        if self.mud == "3k":
+            n = necro.hpbar_corpses(stripped)
+            if n is not None:
+                self.vars["corpses"] = self.necro_counts["corpses"] = n
         for k in ("worth", "protection", "circle", "glamor", "glamor_pct",
                   "glamor_left", "glamor_max", "tport"):
             if k in p:
@@ -11951,6 +12885,12 @@ class MudClient:
         if hp is None:
             self._gentech_seed(gentech.parse_hpbar_eff(clean))
             return
+        # The hpbar prints once a combat round (and on `hp`, hence the
+        # fight check), so it is the round count when no perk line is.
+        if ((self.in_combat or self._party_fight) and not self._fff_combat
+                and not self._dmg_line_seen):
+            self._rounds_watch(self.rounds + 1, "gentech hpbar", clean)
+            self.rounds += 1
         dirty = False
         for f in ("gp1", "gp2"):
             if self.vitals.get(f) != hp[f]:
@@ -12096,6 +13036,16 @@ class MudClient:
         if necro.is_prompt(clean):
             self._necro_prompt(necro.parse_prompt(clean))
             return
+        if self.mud == "3k":
+            sec = necro.parse_inv_footer_3k(clean)
+            if sec:
+                name, n = sec
+                if name == "Encumberance":
+                    self.vars["corpses"] = n
+                elif name != "Smuggling":
+                    self.vars["follower"] = name
+                    self.vars["follower_corpses"] = n
+                self.update_info()
         inv = necro.parse_inv_line(clean)
         if inv:
             changed = False
@@ -12181,8 +13131,8 @@ class MudClient:
     # ---- Viking GXP skill-cost capture (see viking.parse_vskills) -------
     def cmd_vskills(self, _arg=""):
         """`Vskills`: send `vskills` to the MUD and READ (not swallow) its
-        output to refresh the Stats tab's per-skill training costs. Only the
-        4 GXP pools + Daler stream live over MIP; the skill list updates only
+        output to refresh the Skills tab's per-skill training costs. Only the
+        4 GXP pools + Daler stream live over GMCP; the skill list updates only
         on demand here, so we don't scan it on every line."""
         if self.guild.lower() != "vikings":
             self.write_local("[vskills] only available on a Viking.",
@@ -12205,7 +13155,7 @@ class MudClient:
         n = sum(len(t["skills"]) for t in data["trees"])
         self.write_local(
             f"[vskills] loaded {n} skill(s) in {len(data['trees'])} "
-            "tree(s) - see the Stats tab.", "#66cc66")
+            "tree(s) - see the Skills tab.", "#66cc66")
         if self.viking_win is not None and self.viking_win.winfo_exists():
             self.viking_win.set_vskills(data)
 
@@ -12253,7 +13203,7 @@ class MudClient:
     # ---- Viking mushroom-pouch trim (see viking.parse_vpouch) ----------
     def cmd_pouchtrim(self, _arg=""):
         """`Pouchtrim`: send `vpouch`, read it, then discard all but one
-        of every T1 mushroom. T2+ is never touched."""
+        of every T1 and T2 mushroom. T3+ is never touched."""
         if self.guild.lower() != "vikings":
             self.write_local("[pouchtrim] only available on a Viking.",
                              "#cc9933")
@@ -12271,19 +13221,87 @@ class MudClient:
             self.write_local("[pouchtrim] nothing parsed (unexpected "
                              "format?) - nothing discarded.", "#cc9933")
             return
-        # The tier is explicit so a bare name can never hit the T2 copy,
-        # which the readout lists first.
-        cmds = [f"vpouch discard {name.lower()} t1"
-                for name, tier, count in rows if tier == 1
+        # The tier is explicit so a bare name can never hit another tier's
+        # copy of the same mushroom (the readout lists T2 before T1).
+        cmds = [f"vpouch discard {name.lower()} t{tier}"
+                for name, tier, count in rows if tier in (1, 2)
                 for _ in range(count - 1)]
         if not cmds:
-            self.write_local("[pouchtrim] no T1 extras to discard.",
+            self.write_local("[pouchtrim] no T1/T2 extras to discard.",
                              "#66cc66")
             return
-        self.write_local(f"[pouchtrim] discarding {len(cmds)} extra T1 "
+        self.write_local(f"[pouchtrim] discarding {len(cmds)} extra T1/T2 "
                          "mushroom(s).", "#66cc66")
         for c in cmds + ["vpouch"]:
             self.send_line(c)
+
+    def cmd_satchel(self, _arg=""):
+        """`Satchel`: send `stashlist`, read it, then combine every five
+        same-quality fragments into essences and essences into hearts,
+        pulling only what combines, one `sta` per quality."""
+        self._satchel_lines = []
+        self.send_line("stashlist")
+        self.write_local("[satchel] reading the satchel...", "#55aacc")
+
+    def _satchel_scan_line(self, clean):
+        if self._satchel_lines is None:
+            return
+        self._satchel_lines.append(clean)
+        if "items in your satchel" not in clean \
+                and len(self._satchel_lines) < 200:
+            return
+        counts = satchel.parse_stashlist(self._satchel_lines)
+        self._satchel_lines = None
+        if not counts:
+            self.write_local("[satchel] nothing parsed (unexpected "
+                             "format?) - nothing combined.", "#cc9933")
+            return
+        cmds, essences, hearts = satchel.plan(counts)
+        if not cmds:
+            self.write_local("[satchel] nothing to combine.", "#66cc66")
+            return
+        self.write_local(f"[satchel] making {essences} essence(s) and "
+                         f"{hearts} heart(s) in {len(cmds)} commands.",
+                         "#66cc66")
+        for c in cmds:
+            self.send_line(c)
+
+    # ---- Viking livestock buyer (see viking.tagged_market_rows) ---------
+    def cmd_herds(self, _arg=""):
+        """`Herds`: read every lineage's livestock market in turn and buy
+        all of every row carrying a {tag}. No cap or daler checks - the
+        game refuses a buy with no room, counting animals on the road."""
+        if self.guild.lower() != "vikings":
+            self.write_local("[herds] only available on a Viking.",
+                             "#cc9933")
+            return
+        self._herds_queue = list(viking.LIVESTOCK_MARKETS)
+        self._herds_lines = []
+        self._herds_sent = 0
+        self.write_local("[herds] reading 13 livestock markets...",
+                         "#55aacc")
+        self.send_line(f"vlivestock market {self._herds_queue[0]}")
+
+    def _herds_scan_line(self, clean):
+        if not self._herds_queue:
+            return
+        self._herds_lines.append(clean)
+        # Every market ends on its buy-help line; the cap is the backstop
+        # for a reply that never shows one.
+        if "Use vlivestock buy" not in clean \
+                and len(self._herds_lines) < 80:
+            return
+        lineage = self._herds_queue.pop(0)
+        for slot, qty, _tag in viking.tagged_market_rows(self._herds_lines):
+            self.send_line(f"vlivestock buy {lineage} {slot} {qty}")
+            self._herds_sent += 1
+        self._herds_lines = []
+        if self._herds_queue:
+            self.send_line(f"vlivestock market {self._herds_queue[0]}")
+            return
+        self._herds_queue = None
+        self.write_local(f"[herds] done - {self._herds_sent} buy(s) sent "
+                         "for tagged rows.", "#66cc66")
 
     def viking_scan_line(self, clean):
         """While a `Vskills`, `Vsettlements` or `Pouchtrim` read is armed,
@@ -12402,6 +13420,25 @@ class MudClient:
         self._store_bands({g: b[1:] for g, b in
                            viking.parse_vtrade_bands(lines).items()})
 
+    def _caps_scan_line(self, clean):
+        """The per-good caps for the raid ranking, from any `vtrade stock`
+        readout (typed or sent by Missionlist). Each readout replaces them
+        all, so a cap taken off is dropped."""
+        if "Warehouse Stock" in clean:
+            self._caps_lines = []
+            return
+        if getattr(self, "_caps_lines", None) is None:   # also: #hotswap
+            return
+        self._caps_lines.append(clean)
+        if "Daler:" not in clean:
+            if len(self._caps_lines) > 80:      # not a stock readout after all
+                self._caps_lines = None
+            return
+        self._raid_caps = viking.parse_vtrade_caps(self._caps_lines)
+        self._caps_lines = None
+        if self.viking_win is not None and self.viking_win.winfo_exists():
+            self.viking_win.set_raid_caps(self._raid_caps)
+
     def _store_bands(self, new):
         """{good: (min, max)} -> the saved per-good bands, stamped now."""
         if not new:
@@ -12472,9 +13509,11 @@ class MudClient:
                 "refresh (use `Missionlist top5` to see picks anyway).",
                 "#cc9933")
             return
+        prices = {**self._vtrade_prices,
+                  **viking.best_sell_prices(self.viking_state)}
         for m in missions:
             m["net"] = m["daler"] - viking.goods_value(
-                m["requirements"], self._vtrade_prices)
+                m["requirements"], prices)
         viking.apply_rep_weights(missions,
                                  self.setting("mission_rep_weights"))
         stock = self._vtrade_stock
@@ -12600,9 +13639,11 @@ class MudClient:
                 "refresh (use `VNlist top5` to see picks anyway).",
                 "#cc9933")
             return
+        prices = {**self._vtrade_prices,
+                  **viking.best_sell_prices(self.viking_state)}
         for m in missions:
             m["net"] = m["daler"] + viking.goods_value(
-                m["goods"], self._vtrade_prices)
+                m["goods"], prices)
         metric = self._vnlist_metric
         chosen, total_metric, total_daler = viking.best_newbie_picks(
             missions, remaining, metric)
@@ -13071,7 +14112,7 @@ class MudClient:
     # session started on an older build is missing the new ones - and a
     # dict whose SHAPE changed is present but WRONG, which is worse.
     _HOTSWAP_DEFAULTS = (
-        ("powers", dict), ("_bab_queue", list),
+        ("powers", dict), ("_bab_queue", list), ("_necro_follower", str),
         ("taken", lambda: {"rounds": 0, "damage": 0}),
         ("_cstats_prev", lambda: None), ("_cstats_pending", lambda: False),
         ("_cstats_sent_at", lambda: 0.0),
@@ -13080,6 +14121,8 @@ class MudClient:
         ("_sz_restore", lambda: None), ("_sz_restore_at", lambda: 0.0),
         ("_sz_noted_at", lambda: None), ("_dmg_burst", lambda: False),
         ("_map_debug", lambda: False), ("_rounds_at_end", lambda: 0),
+        ("_round_carry", dict), ("_stash_enemy", lambda: ""),
+        ("_stash_at", lambda: 0.0),
         # Added 2026-09-20 with _combat_stale_check. The read site guards
         # with getattr too, but this list is the project's answer to
         # "guarding each read site individually kept missing the next one".
@@ -13090,6 +14133,7 @@ class MudClient:
         ("_gmcp_room_mob_names", dict),
         ("_gmcp_room_seen", lambda: False),
         ("_glance_due", lambda: None), ("_merc_line_held", str),
+        ("_mapfind_due", lambda: None),
         ("_chaossea_floor_wants", list),
         # Added 2026-09-15 with the Guild.Map handler. Without it a
         # hotswapped instance raises on the first `pos` packet, and an
@@ -13098,9 +14142,19 @@ class MudClient:
         ("_viking_map_dims", dict), ("_viking_last_cell", lambda: None),
         ("_vsettle_capture", lambda: False), ("_vsettle_lines", list),
         ("_vpouch_capture", lambda: False), ("_vpouch_lines", list),
+        ("_satchel_lines", lambda: None),
+        ("_herds_queue", lambda: None), ("_herds_lines", list),
+        ("_herds_sent", int),
+        ("craft_win", lambda: None), ("craft_state", craft.new_state),
+        ("_craft_announced", set), ("_kill_pending", list),
+        ("_craft_dirty", lambda: False),
+        ("_xp_seen", lambda: None), ("_xp_jump", int),
+        ("kill_win", lambda: None), ("_fight_t0", lambda: None),
+        ("_fight_end", lambda: None), ("_party_fight", lambda: False),
         ("_last_tick_error", lambda: None),
         ("_cart_cd_until", lambda: None),
         ("_viking_voyage", dict), ("_voyage_due", lambda: None),
+        ("_viking_gmcp_window", dict),
         ("_bands_lines", lambda: None), ("_vtrade_bands", dict),
         ("_settler_line", lambda: None),
         ("_cube_on", lambda: False), ("_cube_job", lambda: None),
@@ -13109,11 +14163,13 @@ class MudClient:
         ("_cube_combat_end", float), ("_cube_arrived", float),
         ("_cube_fight_t0", float), ("_cube_wait_t0", lambda: None),
         ("_cube_swung", lambda: False), ("_cube_portals", set),
+        ("_cube_ends", set),
         ("_cube_goal", lambda: None), ("_cube_why", str),
         ("_cube_find", lambda: None), ("_cube_seen", set),
         ("_overview_good", lambda: None),
         ("gentech", dict), ("_gentech_line", str),
         ("monk", dict), ("_monk_line", str),
+        ("angel_soul", lambda: None), ("_angel_line", str),
         ("jugger", dict), ("_jugger_line", str),
         ("mage", dict), ("_mage_line", str),
         ("knight", dict), ("_knight_line", str),
@@ -13227,7 +14283,7 @@ class MudClient:
         ex = " ".join(self.exits) if self.exits else "-"
         self.tb["room"].configure(text=f"{self.room} [{ex}]")
         self.tb["rounds"].configure(
-            text=f"rnd {self.rounds}" + (" *" if self.in_combat
+            text=f"rnd {self.shown_rounds()}" + (" *" if self.in_combat
                                          else ""))
         self.tb["idle"].configure(text=f"idle {self.fmt_mmss(idle)}")
         if not dm_limit:
@@ -13242,6 +14298,14 @@ class MudClient:
         self._poll_reminders(now)
         self._touch_last_seen(now)
         self._cart_tick(now)
+        self._craft_tick()
+        self._fight_tick(now)
+        self._kill_flush()
+        # hasattr: a window opened before a #hotswap is the old class.
+        if self.viking_win is not None and \
+                self.viking_win.winfo_exists() and \
+                hasattr(self.viking_win, "tick_builds"):
+            self.viking_win.tick_builds()
         due = getattr(self, "_voyage_due", None)
         if self._reminders_cache or self._cart_cd_until is not None or \
                 (due and now < due + 2):
@@ -13339,6 +14403,8 @@ class MudClient:
             self.history.append(raw)
             self.history = self.history[-200:]
         self.history_pos = None
+        if raw.strip() and self.echo_on:
+            self._vocab_learn(raw)
         self.process_input(raw, manual=True)
 
     def _history_match(self, start, step):
@@ -13384,6 +14450,121 @@ class MudClient:
         else:
             self.history_pos = idx
             self.entry.insert(0, self.history[idx])
+        return "break"
+
+    # Capitalised bare-word client commands (process_input runs them as
+    # #commands; the dictionary also completes them).
+    CLIENT_WORDS = (
+        "Go", "Landmark", "Mapfix", "Chart",
+        "Maproom", "Maprerate", "Mapnote", "Mapoverland", "Areadetail",
+        "Maplink", "Mapunlink", "Mapcheck",
+        "Mapwipe", "Toggle", "Toggles",
+        "VN", "Track", "Untrack", "Bot",
+        "Hunt", "Fence", "Scan", "Gswap", "Run",
+        "Reagents", "Explore", "Agent",
+        "Reminder", "Reminders", "Corpse", "Combat",
+        "Mapfind", "Mapgo",
+        "Vskills", "Missionlist", "VNlist",
+        "Chaossea", "Pouchtrim", "Cube", "Satchel",
+        "Herds", "Craft")
+
+    # ------------------------------------------------ smart dictionary
+    def _vocab_path(self):
+        return os.path.join(paths.LOGS_DIR, "vocab-%s-%s-%s.json" % (
+            paths.safe_name(self.character or "none"),
+            paths.safe_name(self.mud), paths.safe_name(self.guild)))
+
+    def _vocab(self):
+        # Lazy: #hotswap keeps an old instance that never built one, and a
+        # Gswap points it at another guild's file (see _vocab_switch).
+        v = getattr(self, "_vocab_obj", None)
+        if v is None:
+            v = self._vocab_obj = vocab.Vocab.load(self._vocab_path())
+        return v
+
+    def _vocab_save(self):
+        v = getattr(self, "_vocab_obj", None)
+        if v is not None and v.dirty:
+            v.save(self._vocab_path())
+
+    def _vocab_fixed(self):
+        return (list(self.aliases) + list(self.CLIENT_WORDS)
+                + list(self._macro_defs()))
+
+    def _vocab_nouns(self):
+        """The room right now, as the words a command would use."""
+        out = []
+        for raw in self._gmcp_room_mob_names.values():
+            k = self._keyword_from_mob_line(raw)
+            if k and k not in out:
+                out.append(k)
+        for item in self._gmcp_room_items:
+            w = item.split()[-1].strip(".,") if item.split() else ""
+            if w and w not in out:
+                out.append(w)
+        return out
+
+    def _vocab_learn(self, raw):
+        """A typed line (Enter, echo on - never a password)."""
+        cmds = [c for c in self.split_commands(raw) if c.strip()]
+        v = self._vocab()
+        for c in cmds:
+            v.learn(c)
+        self._vocab_typed, self._vocab_typed_at = cmds, time.time()
+        if v.dirty >= 10:
+            self._vocab_save()
+
+    NO_REASON_RE = re.compile(r"^There is no reason to '(.+?)' here\.?$")
+
+    def _vocab_refused(self, clean):
+        """3s: "There is no reason to 'glnace' here."; 3k: "What?". The
+        typed command is forgotten, and its likely fix put in the input line
+        (if that's empty) for Enter to send - never sent by itself."""
+        typed = getattr(self, "_vocab_typed", None)
+        if not typed or time.time() - self._vocab_typed_at > 3:
+            return
+        m = self.NO_REASON_RE.match(clean)
+        if m:
+            verb = m.group(1)
+        elif clean.strip() == "What?" and len(typed) == 1:
+            verb = typed[0].split()[0]
+        else:
+            return
+        cmd = next((c for c in typed if c.split()[0] == verb), None)
+        if cmd is None:
+            return
+        self._vocab_typed = None
+        v = self._vocab()
+        v.forget(verb)
+        fix = v.closest(verb, self._vocab_fixed())
+        if not fix:
+            return
+        retry = fix + cmd.strip()[len(verb):]
+        if self.entry.get() == "":
+            self.entry.insert(0, retry)
+            self.write_local(f"[did you mean: {retry} - Enter sends it]",
+                             "#8899aa")
+        else:
+            self.write_local(f"[did you mean: {retry}]", "#8899aa")
+
+    def complete_input(self, _event=None):
+        """Tab: complete the word being typed; Tab again cycles the
+        choices. Learned commands first, then aliases/client words; after
+        the first word, what's in the room, then what followed it before."""
+        text = self.entry.get()
+        if not self.echo_on:
+            return "break"                  # a password prompt
+        if text != getattr(self, "_tab_last", None):
+            self._tab_base = text
+            self._tab_list = self._vocab().complete(
+                text, self._vocab_nouns(), self._vocab_fixed())
+            self._tab_i = -1
+        if not self._tab_list:
+            return "break"
+        self._tab_i = (self._tab_i + 1) % len(self._tab_list)
+        self._tab_last = self._tab_list[self._tab_i]
+        self.entry.delete(0, "end")
+        self.entry.insert(0, self._tab_last)
         return "break"
 
     def split_commands(self, line):
@@ -13453,18 +14634,7 @@ class MudClient:
             # needed); the lowercase forms pass straight through to the
             # MUD, so a MUD `go home` exit never collides with a `home`
             # landmark.
-            if words and (words[0] in (
-                    "Go", "Landmark", "Mapfix", "Chart",
-                    "Maproom", "Maprerate", "Mapnote",
-                    "Maplink", "Mapunlink", "Mapcheck",
-                    "Mapwipe", "Toggle", "Toggles",
-                    "VN", "Track", "Untrack", "Bot",
-                    "Hunt", "Fence", "Scan", "Gswap", "Run",
-                    "Reagents", "Explore", "Agent",
-                    "Reminder", "Reminders", "Corpse", "Combat",
-                    "Mapfind", "Mapgo",
-                    "Vskills", "Missionlist", "VNlist",
-                    "Chaossea", "Pouchtrim", "Cube")
+            if words and (words[0] in self.CLIENT_WORDS
                     # a guild "macros" entry (e.g. bladesinger autoregen).
                     # ANY capitalisation, unlike the list above: the name
                     # comes from the user's own config, not this hardcoded
@@ -13650,6 +14820,39 @@ class MudClient:
         for _p, rx in self.chat_gags:
             if rx.search(line):
                 return True
+        return False
+
+    def is_ignored(self, name):
+        """True for a talker on the #ignore list. Exact name, any case; a
+        cross-mud talker arrives as "Name@3k". getattr because a session
+        #hotswapped from before this feature has no self.ignores yet."""
+        nm = str(name or "").split("@")[0].strip().lower()
+        return bool(nm) and nm in (getattr(self, "ignores", None) or ())
+
+    # A chat line names its talker near the start: "Pest shouts:",
+    # "[Auction] Pest (frem) :", "-<[ Pest [D95] ]>-:".
+    IGNORE_HEAD_SPAN = 40
+
+    def ignore_line(self, clean):
+        """Main-pane half of #ignore. Matched on the plain line's own text
+        rather than armed by the chat packet, because the order of the two
+        is not fixed - on 3s gossip/ctell the line arrives FIRST. A head
+        line has an ignored name as a whole word before its first colon;
+        the wrapped continuation lines after it are indented."""
+        if not getattr(self, "ignores", None):
+            return False
+        if getattr(self, "_ignore_cont", False):
+            if clean[:1].isspace() and clean.strip():
+                return True
+            self._ignore_cont = False
+        # `shout history` and friends prefix each line with "HH:MM ".
+        head, colon, _rest = re.sub(r"^\d\d:\d\d ", "",
+                                    clean).partition(":")
+        if colon and len(head) <= self.IGNORE_HEAD_SPAN and any(
+                w in self.ignores
+                for w in re.findall(r"[a-z]+", head.lower())):
+            self._ignore_cont = True
+            return True
         return False
 
     # TEMPORARY DIAGNOSTIC (2026-08-31) for the viking round-counter bug:
@@ -14013,7 +15216,21 @@ class MudClient:
                 # trailing swing from this same round cannot re-arm them.
                 self._last_kill_name = mob.strip().lower()
                 self._last_kill_at = time.time()
-                self.kills.append((mob, self.rounds or self._rounds_at_end))
+                # A remembered fight (_carry_rounds) already holds this
+                # visit's rounds if the fight-over packet came first. The
+                # kill text's name can differ from Char.Combat's ("The
+                # Aurothon Guardian"), so fall back to what was just stashed.
+                key = self._last_kill_name
+                st = self._stash_enemy
+                if key not in self._round_carry and st and \
+                        (st in key or key in st) and \
+                        time.time() - self._stash_at <= self.POSTMORTEM_S:
+                    key = st
+                carried = self._round_carry.pop(key, None)
+                total = (carried + self.rounds if carried is not None
+                         else self.rounds or self._rounds_at_end)
+                killlog.note_rounds(self._kill_pending, total)
+                self.kills.append((mob, total))
                 self._rounds_at_end = 0
                 self.kills = self.kills[-8:]   # newest 8; oldest rolls off
                 if self._run_on:
@@ -14134,6 +15351,10 @@ class MudClient:
                    else " - commands kept; 'Corpse on' to re-arm."),
                 "#66cc66" if low == "on" else "#cc9933")
             return
+        if low == "presets" or low.split(None, 1)[0] == "preset":
+            self._corpse_preset(arg.split(None, 1)[1]
+                                if low != "presets" and " " in arg else "")
+            return
         # which key?
         key = "solo"
         m = re.match(r"(solo|party)\b\s*(.*)$", arg, re.I)
@@ -14181,6 +15402,71 @@ class MudClient:
         self.write_local(f"[corpse] {key} routine set "
                          f"({self.cascade.label_for(scope)}): {value}",
                          "#cc99ee")
+
+    def _corpse_preset(self, arg):
+        """`Corpse presets` lists, `Corpse preset <name>` switches the
+        routine to a saved one, `Corpse preset save|delete <name>`.
+        Stored as corpse.presets {name: {"solo", "party"}} at the routine's
+        scope. No party key = party uses solo (written as None on switch,
+        which _fire_corpse reads as fall back to solo)."""
+        scope = self._routine_scope()
+        cfg = self.corpse_cfg or {}
+        presets = dict(cfg.get("presets") or {})
+        words = arg.split()
+        if not words:
+            if not presets:
+                self.write_local("No corpse presets. 'Corpse preset save "
+                                 "<name>' saves the current routine.",
+                                 "#cc9933")
+            for name, p in sorted(presets.items()):
+                active = (p.get("solo", "") == (cfg.get("solo") or "")
+                          and p.get("party") == cfg.get("party"))
+                party = p.get("party")
+                self.write_local(
+                    f"  {name}{' (active)' if active else ''}: "
+                    f"solo {p.get('solo', '')!r}"
+                    + (f", party {party!r}" if party is not None
+                       else ", party uses solo"))
+            return
+        if words[0].lower() in ("save", "delete") and len(words) == 2:
+            name = words[1]
+            if words[0].lower() == "save":
+                p = {"solo": cfg.get("solo") or ""}
+                if cfg.get("party") is not None:
+                    p["party"] = cfg["party"]
+                presets[name] = p
+            elif presets.pop(name, None) is None:
+                self.write_local(f"No corpse preset '{name}'.", "#cc6666")
+                return
+            err = self.cascade.save_entry(scope, "corpse", "presets", presets)
+            if err:
+                self.write_local(f"[corpse] {err}", "#cc6666")
+                return
+            self.load_layers()
+            self.write_local(f"[corpse] preset '{name}' "
+                             f"{'saved' if words[0].lower() == 'save' else 'deleted'} "
+                             f"({self.cascade.label_for(scope)}).", "#cc99ee")
+            return
+        if len(words) != 1:
+            self.write_local("Usage: Corpse presets | Corpse preset <name> | "
+                             "Corpse preset save|delete <name>", "#cc6666")
+            return
+        name = words[0]
+        p = presets.get(name)
+        if p is None:
+            self.write_local(f"No corpse preset '{name}'. 'Corpse presets' "
+                             "lists them.", "#cc6666")
+            return
+        for key in ("solo", "party"):
+            err = self.cascade.save_entry(scope, "corpse", key, p.get(key))
+            if err:
+                self.write_local(f"[corpse] {err}", "#cc6666")
+                return
+        self.load_layers()
+        self.write_local(f"[corpse] using preset '{name}'.", "#cc99ee")
+        if not (self.corpse_cfg or {}).get("on", True):
+            self.write_local("  the routine is switched OFF - 'Corpse on' "
+                             "to re-arm.", "#cc9933")
 
     def cmd_mapdebug(self, _arg=""):
         """`#mapdebug` - why the map pane is (not) drawing connectors.
@@ -14245,14 +15531,20 @@ class MudClient:
         glance, search the name, and tell the candidates apart by their
         exits - 3k names rooms very repetitively (every room on a level
         of Kikipopo's Section Z is "Section 42"), so the exit list is the
-        whole point, not a nicety. Then `Mapgo <id>` pins it."""
+        whole point, not a nicety. Then `Mapgo <id>` pins it.
+
+        Bare `Mapfind` does the glance itself - see _mapfind_scan_line."""
         text = arg.strip().lower()
-        if not text:
-            self.write_local("Usage: Mapfind <part of a room name or area>",
-                             "#cc9933")
-            return
         if not self.tmap:
             self.write_local("[mapfind] no map loaded.", "#cc6666")
+            return
+        if not text:
+            if self.map_backend == "sqlite":
+                self.write_local("Usage: Mapfind <part of a room name or "
+                                 "area>", "#cc9933")
+                return
+            self._mapfind_due = time.time()
+            self.send_line("glance")
             return
         hits = []
         for rid, room in self.tmap.rooms.items():
@@ -14263,9 +15555,12 @@ class MudClient:
             self.write_local(f"[mapfind] no rooms match {arg.strip()!r}.",
                              "#cc9933")
             return
+        self._mapfind_list(hits, f"{len(hits)} room(s) match "
+                                 f"{arg.strip()!r}:")
+
+    def _mapfind_list(self, hits, header):
         hits.sort()
-        self.write_local(f"[mapfind] {len(hits)} room(s) match "
-                         f"{arg.strip()!r}:", "#cc99ee")
+        self.write_local(f"[mapfind] {header}", "#cc99ee")
         for rid, name, area, exits in hits[:self.MAPFIND_LIMIT]:
             self.write_local(f"  {rid:<7} {area:<24} {name}")
             self.write_local(f"          exits: "
@@ -14275,6 +15570,66 @@ class MudClient:
                              "narrow the search.", "#cc9933")
         self.write_local("  'Mapgo <id>' to tell the map you're in one.",
                          "#8899bb")
+
+    def _mapfind_scan_line(self, clean):
+        """The room title answering a bare `Mapfind`'s glance.
+
+        A 3k glance sends a lone MIP DDD (exits only, no BAD) and prints
+        the title as text, e.g. logs/din-20260909.log:
+
+            There is no reason to 'pwho' here.
+            >
+            MIP DDD w~se
+            A Courtyard (w,se)
+
+        so the title line is the only place the name exists. Pinned only
+        on a single exact name+exits match; ties and exit mismatches are
+        listed for Mapgo instead (see
+        TinMap.candidates for why an exit mismatch is a different room)."""
+        due = getattr(self, "_mapfind_due", None)
+        if due is None:
+            return
+        if time.time() - due > 5.0:
+            self._mapfind_due = None
+            self.write_local("[mapfind] no room title came back from the "
+                             "glance.", "#cc9933")
+            return
+        name, exits, _v = mapdata.split_name(clean.lstrip("> "))
+        if not exits or not self.tmap or not self.locator:
+            return
+        self._mapfind_due = None
+        title = f"{name} ({','.join(exits)})"
+        matches = self.tmap.candidates(name, exits)
+        if len(matches) == 1:
+            rid = matches[0]
+            self.locator.force(rid)
+            # Same reason as _sz_try_restore: a stale _last_move would be
+            # followed from the new room on the next packet.
+            self._last_move = None
+            self._tin_moves_pending = 0
+            self.write_local(f"[mapfind] now at room {rid}: {name} "
+                             f"({self.tmap.rooms[rid].area or '?'})",
+                             "#66cc66")
+            self.render_tin_map(rid)
+            self.update_info()
+            return
+        if matches:
+            hits = matches
+            header = f"{len(matches)} rooms match {title} exactly:"
+        else:
+            hits = self.tmap.by_name.get(name.lower(), [])
+            if not hits:
+                self.write_local(f"[mapfind] {title} is not on the map.",
+                                 "#cc9933")
+                return
+            header = (f"nothing matches {title} exactly; same name, "
+                      "different exits:")
+        rows = []
+        for rid in hits:
+            room = self.tmap.rooms[rid]
+            rname, rexits, _v = mapdata.split_name(room.name or "")
+            rows.append((rid, rname, room.area or "?", rexits))
+        self._mapfind_list(rows, header)
 
     def cmd_mapgo(self, arg):
         """`Mapgo <id>` - pin the locator to a room found with Mapfind.
@@ -14586,6 +15941,10 @@ class MudClient:
             lines.append(f"vnum: {self.room_vnum}")
         if self.show_mapdetail:
             lines.extend(self._mapdetail_lines())
+        else:
+            # the room's live exits; mapdetail's block has them with
+            # destinations. Empty = not known (stale exits get cleared).
+            lines.append("exits: " + (", ".join(self.exits) or "?"))
         pwr_at, pwr = len(lines), self._powers_lines()
         lines.extend(pwr)
         if self.guild.lower() == "changelings":
@@ -14737,6 +16096,18 @@ class MudClient:
             self.info.insert("end", f"  {name}\n",
                              "angel_on" if name in shown else "angel_off")
 
+    def _necro_corpse_line(self):
+        """Corpses on you and on your raised follower (Guild.Undead), shown
+        at all times - '?' until the first count arrives."""
+        v = self.vars
+        mine = v.get("corpses", "?")
+        if v.get("follower"):
+            theirs = (f"{v.get('follower_corpses', '?')} on "
+                      f"{v['follower']}")
+        else:
+            theirs = "no follower"
+        return f"  Corpses: {mine} carried, {theirs}"
+
     def _render_necro_status(self):
         """Necro Status block in the info pane: worth / protection / veil /
         reset / circle, with worth<125 and protection/veil OFF flagged red
@@ -14744,12 +16115,10 @@ class MudClient:
         if self.guild.lower() != "necromancers":
             return
         v = self.vars
-        if not any(k in v for k in
-                   ("worth", "protection", "veil", "reset", "circle")):
-            return
         if self.info.index("end-1c") != "1.0":
             self.info.insert("end", "\n")
         self.info.insert("end", "Necro\n", "track_hdr")
+        self.info.insert("end", self._necro_corpse_line() + "\n")
         if "worth" in v:
             self.info.insert("end", "  Worth: ")
             self.info.insert("end", f"{v['worth']}%\n",
@@ -14827,7 +16196,11 @@ class MudClient:
                 pass
         h = self.small_font.metrics("ascent")
         width = max(120, self.info.winfo_width() - 24)
-        cv = tk.Canvas(self.info, height=h * 2 + 3, width=width,
+        # Row 3, 3s only (psummon is a 3s mechanic): the shadow portal.
+        portal = str(getattr(self, "mud", "")).lower() == "3s"
+        rows = 3 if portal else 2
+        cv = tk.Canvas(self.info, height=h * rows + 3 * (rows - 1),
+                       width=width,
                        bg="#10141a", highlightthickness=0, borderwidth=0)
         self._blade_bar_canvas = cv
         seg = width / len(blade.FLAG_BAR)
@@ -14843,6 +16216,21 @@ class MudClient:
                             fill=self._BAR_UP if up else self._BAR_IDLE)
         cv.create_text(width / 2, h + 3 + h / 2, text="Blur",
                        font=self.small_font, fill="#0c0c12")
+        if portal:
+            # katmud_scripts tracks the portal off its own text lines. Same
+            # 120s give-up as its PORTAL_LIFETIME, so a portal walked away
+            # from (the copies never seen leaving) does not stay green.
+            v = getattr(self, "vars", {})
+            # ...and it is destroyed on leaving its room (GAME FACT, user).
+            up = (bool(v.get("portals_active"))
+                  and time.time() - v.get("_portals_t", 0) <= 120
+                  and v.get("_portal_room") == getattr(self, "room_vnum",
+                                                       None))
+            y = (h + 3) * 2
+            cv.create_rectangle(0, y, width, y + h, width=0,
+                                fill=self._BAR_UP if up else self._BAR_IDLE)
+            cv.create_text(width / 2, y + h / 2, text="Portal",
+                           font=self.small_font, fill="#0c0c12")
         self.info.insert("end", "\n")
         self.info.window_create("end", window=cv)
         self.info.insert("end", "\n")
@@ -15281,6 +16669,21 @@ class MudClient:
             # The mirror of #mipraw. With both transports running, having
             # the two raw streams side by side is how a ported feed gets
             # verified against the MIP one it replaces.
+            if arg.strip().lower() == "login":
+                buf = self._gmcp_login_buf or []
+                fname = os.path.join(
+                    paths.LOGS_DIR,
+                    time.strftime("gmcp_login_%Y%m%d_%H%M%S.log"))
+                try:
+                    with open(fname, "w", encoding="utf-8") as f:
+                        f.write("\n".join(buf))
+                    self.write_local(
+                        f"GMCP login capture - first {len(buf)} packets"
+                        f" since connect saved to {fname}", "#55aacc")
+                except OSError as e:
+                    self.write_local(f"GMCP log save failed: {e}",
+                                     "#cc6666")
+                return
             self.gmcpraw = not self.gmcpraw
             if self.gmcpraw:
                 self.gmcpraw_buf = []
@@ -15422,6 +16825,25 @@ class MudClient:
                 self.cascade.save_entry("character", "chat_gags",
                                         pattern, pattern)
                 self.write_local(f"Chat gag /{pattern}/ added.")
+            self.load_layers()
+        elif name == "ignore":
+            # Global scope: a player's name is the same whichever character
+            # or mud you are on.
+            who = arg.strip().lower()
+            if not who:
+                if not self.ignores:
+                    self.write_local("Nobody is ignored. #ignore <name> "
+                                     "to add (toggles).")
+                for n in sorted(self.ignores):
+                    self.write_local(f"  {n}")
+                return
+            if who in self.ignores:
+                self.cascade.delete_entry("global", "ignores", who)
+                self.write_local(f"No longer ignoring {who}.")
+            else:
+                self.cascade.save_entry("global", "ignores", who, who)
+                self.write_local(f"Ignoring {who}: all their chat and tells "
+                                 "are hidden, here and in the chat pane.")
             self.load_layers()
         elif name == "chatgags":
             if not self.chat_gags:
@@ -15709,6 +17131,12 @@ class MudClient:
             self.cmd_vsettlements(arg)
         elif name == "pouchtrim":
             self.cmd_pouchtrim(arg)
+        elif name == "satchel":
+            self.cmd_satchel(arg)
+        elif name == "herds":
+            self.cmd_herds(arg)
+        elif name == "craft":
+            self.open_craft_status()
         elif name == "vn":
             self.cmd_vn(arg)
         elif name == "track":
@@ -15741,6 +17169,8 @@ class MudClient:
             self.cmd_reagents(arg)
         elif name in ("mob", "mobs", "scan"):
             self.cmd_mob(arg)
+        elif name == "kills":
+            self.cmd_kills(arg)
         elif name == "stop":
             self._stop_all_automation("stopped")
         elif name == "speedruns":
@@ -15874,10 +17304,14 @@ class MudClient:
                 self.sql_chart_toggle()      # bare Chart = manual toggle
         elif name == "maproom":
             self.sql_maproom()
+        elif name == "areadetail":
+            self.sql_areadetail()
         elif name == "maprerate":
             self.sql_maprerate()
         elif name == "mapnote":
             self.sql_mapnote(arg)
+        elif name == "mapoverland":
+            self.sql_mapoverland(arg)
         elif name == "maplink":
             self.sql_maplink(arg)
         elif name == "mapunlink":
@@ -16065,6 +17499,12 @@ class MudClient:
             if self.viking_win is not None and \
                     self.viking_win.winfo_exists():
                 vals["viking_geometry"] = self.viking_win.geometry()
+            if self.craft_win is not None and self.craft_win.winfo_exists():
+                vals["craft_geometry"] = self.craft_win.geometry()
+                vals["craft_topmost"] = bool(
+                    self.craft_win.topmost_var.get())
+                vals["craft_all_realms"] = bool(
+                    self.craft_win.all_realms_var.get())
             # right-column sash positions: text|panes divider x, then the
             # chat/map/info divider ys (2 sashes for the 3 stacked panes).
             # Nested so a sash hiccup never blocks the geometry save.
@@ -16078,12 +17518,22 @@ class MudClient:
         except tk.TclError:
             pass
 
+    def _take_focus(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+            self.entry.focus_set()
+        except tk.TclError:
+            pass
+
     def _switch_character(self):
         picker.spawn_picker()
         self.on_close()
 
     def on_close(self):
         self.save_window_geometry()
+        self._vocab_save()
         if self._maxes_dirty:
             self.persist_seen_max()
         if self.log_file:
@@ -16109,6 +17559,8 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
   #trigmode /regex/ = party|noparty|always | #party [on|off]
   #gag /pattern/ | #gags | #keys
   #chatgag /pattern/ | #chatgags   (filter the chat/tell pane only)
+  #ignore [name]                  (toggle: hide a player's chat + tells
+                                   everywhere; no name = list)
   #guild                          (active guild + its layer file path)
   #deadman <minutes|off> | #mip | #mipraw | #raw | #markers | #vperf
   #gmcpsub | #gmcpsend <payload>   (#gmcpsub reprints the last
@@ -16143,13 +17595,19 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
       re-arms without retyping them; 'Corpse clear' is the one that wipes
       the string. A routine inherited from a broader layer can't be
       deleted from here, so clear overrides it as empty and says so.)
+  Corpse presets | Corpse preset <name> | Corpse preset save <name> |
+  Corpse preset delete <name>
+      (named corpse routines: save the current solo/party routine under
+      a name, then switch between them. Same scope as the routine.)
   Mapfind <text> | Mapgo <id>
       (tin-backend map, e.g. 3k: Mapfind lists every room whose name or
       area matches, with each one's id and EXIT LIST - which is how you
       tell apart the several rooms sharing a name (a whole level of
       Section Z is called 'Section 42'). Mapgo pins the map to one of
       them when the locator has lost track. Mapgo does not verify you
-      are really there.)
+      are really there. Bare 'Mapfind' glances and pins the map itself
+      when exactly one room matches the name + exits; otherwise it lists
+      the lookalikes for Mapgo.)
   Combat | Combat <cmd> | Combat if <round> <hp%> <cmd> | Combat rem <cmd>
   | Combat rem if <round> <hp%> | Combat off/on | Combat clear
       (baseline per-fight routine: 'Combat <cmd>' ADDS <cmd> to the list
@@ -16191,7 +17649,7 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
       stops in place instead). Biases movement toward the 3s minimap's mob
       cells when present (charted only - mapless has no minimap to bias
       from). Toggle flat makes it skip up/down exits. wander_clear_limit
-      (default 30, 0=off) replaces hunt_clear_limit's no-combat stop when
+      (default 50, 0=off) replaces hunt_clear_limit's no-combat stop when
       mapless.)
   Hunt <target> | Hunt mapless <target>   (same roam, but only kills that
       target: sends 'kill <target>' in any room with a mob, moving on when the
@@ -16266,6 +17724,10 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
       returns to start. Bare Run
       lists bots / shows progress; 'Run resume' restarts the last bot from
       its in-memory step index.)
+  Explore fence <dir> [<dir>...]   (Explore, but never take those exits
+      from THIS room - not probed, not walked through. Leaves a neighbouring
+      area or a nasty wing alone; anything beyond that is reachable another
+      way still gets charted.)
   Explore | Explore off    (auto-chart the current area's open stubs: probes
       each unmapped exit through the charting gate, filling the map outward.
       Only cardinal/ordinal exits are auto-walked; up/down/enter/out etc. are
@@ -16294,10 +17756,17 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
   Reagents [n]             (Necro: 'gs' then buy each reagent up to n
       (default 999), skipping bloodmoss, using the fresh gs counts)
   Vskills                  (Viking: send 'vskills' and READ it (not swallow)
-      to refresh the Stats tab's GXP pools + per-skill training costs. Daler
-      and the 4 pools stream live over MIP; the skill list updates on demand.)
+      to refresh the Skills tab's GXP pools + per-skill training costs. Daler
+      and the 4 pools stream live over GMCP; the skill list updates on demand.)
   Pouchtrim                (Viking: read 'vpouch' and discard all but one
-      of every T1 mushroom; T2+ is left alone.)
+      of every T1 and T2 mushroom; T3+ is left alone.)
+  Craft                    (3s: open the Crafting panel - build timers, ready
+      to collect, tokens, souls, skills. Fed by GMCP; the tick, universal
+      tokens, legacy XP and essence fill in when you type cscore / cenchant.
+      Alerts: Toggle cbuilt | cready | cwell | crank | csound.)
+  Satchel                  (read 'stashlist', then combine fragments into
+      essences and essences into hearts, one quality at a time, and stash
+      the results back.)
   Missionlist [top5]        (Viking: send 'vtrade prices' + 'vmission
       list' and recommend which missions to accept for the highest total
       NET daler (reward minus the market value of the goods delivered)
@@ -16312,6 +17781,13 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
       'top5' ignores the quota and shows the best 5 anyway. `VNlist
       clear` wipes the Newbie Errands section from the info pane without
       re-reading the board.)
+  #kills | #kills all | #kills mobs [name]   (every kill is recorded as
+      one line in logs/kills.tsv: mob, killer, rounds, XP, the token and
+      soul it paid, area. #kills shows this character's totals, top 3 and
+      last 10 kills; all = every character; mobs = grouped by mob.)
+  #kills best [all]   (kill tracker window: best XP a kill and XP/min by
+      area, this character (all = everyone) on this mud. Click an area or
+      monster to open it, double-click a kill room to Go there.)
   Scan [name] | #mobs | #mob <name>   (mob database: Scan/#mob <name>
       searches, no arg = count. Any character can look up; auto-filled from
       Din's 'vscan1' reports, keyed by name+area of the current room.)
@@ -16341,8 +17817,14 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
       the entry room's rated area), then return to start and report. 'simple' =
       compass exits only; optional <return> cmd for an asymmetric entry. Pauses
       in combat, stops on deadman/#stop - supervise it.)
+  Areadetail   (this room's area: name, coder, rooms charted, every mob
+      vscan'd there with its class, untested exits by room, and charted
+      exits that lead into other areas or unrated rooms)
   Maproom | Maprerate | Mapnote <text> | Mapnote clear   (room details
       / notes; Maprerate re-sends the rating request for this room)
+  Mapoverland <name> | Mapoverland   (name the area-less overland you stand
+      on, e.g. 'Mapoverland Science Overland', so Explore and the map pane
+      treat it as an area; bare re-floods a named overland)
   Maplink <dir> [command] <destvnum> | Mapunlink <dir>|<command>
       (manually fix an exit; bare Go/Landmark/Mapfix/Chart/Map* work
       without the #; lowercase passes through to the MUD)

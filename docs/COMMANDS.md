@@ -20,7 +20,7 @@ sent straight to the MUD.
 
 **Bare-word commands** (also accept a `#` prefix, lowercase):
 
-`Go` `Landmark` `Mapfix` `Chart` `Maproom` `Maprerate` `Mapnote`
+`Go` `Landmark` `Mapfix` `Chart` `Maproom` `Maprerate` `Mapnote` `Mapoverland`
 `Maplink` `Mapunlink` `Mapcheck` `Mapwipe` `Toggle` `Toggles` `VN`
 `Track` `Untrack` `Bot` `Hunt` `Scan` `Gswap` `Run` `Reagents`
 `Explore` `Agent` `Reminder` `Reminders` `Corpse` `Vskills`
@@ -67,6 +67,7 @@ the `#`.
 | `#gags` | List gags. |
 | `#chatgag /<pattern>/` | Toggle a gag that only filters the chat/tell pane. |
 | `#chatgags` | List chat gags. |
+| `#ignore <name>` | Toggle ignoring a player: their chat on every channel and their tells are hidden from both the main window and the chat pane, on every character and mud. `#ignore` alone lists who is ignored. |
 | `#clearchat` / `#chatclear` | Clear the chat/tell pane. |
 | `#keys` | List keybindings and their source layer. |
 
@@ -84,7 +85,7 @@ flood breaker.
 | `Bot` | Roam the current room's **charted area**, fighting aggro mobs as they engage, then moving on. Needs the sqlite map, autocombat, and the two room-marker asets (see `#markers`). Empty rooms are skipped instantly; rooms holding a non-party player are ceded. |
 | `Bot mapless` | Same, but with no map requirement — roams by direction only, for zones that can't be charted (e.g. every room sharing one vnum). No area-left stop; a deadman trip stops in place rather than walking home. |
 | `Bot off` | Stop. |
-| `Hunt` / `Hunt mapless` | Like `Bot` but **actively attacks** any mob it finds. Uses the guild setting `autoattack_command` if set (a `{t}` token is replaced with the mob keyword from the italic marker line), else `kill <keyword>`. Skips non-party players (party = `pwho` roster + setting `bot_party_whitelist`). Biases movement toward the 3s minimap's mob cells when charted. `Toggle flat` makes it skip up/down exits. When mapless, `wander_clear_limit` (default 30, `0` = off) replaces `hunt_clear_limit`'s no-combat stop. |
+| `Hunt` / `Hunt mapless` | Like `Bot` but **actively attacks** any mob it finds. Uses the guild setting `autoattack_command` if set (a `{t}` token is replaced with the mob keyword from the italic marker line), else `kill <keyword>`. Skips non-party players (party = `pwho` roster + setting `bot_party_whitelist`). Biases movement toward the 3s minimap's mob cells when charted. `Toggle flat` makes it skip up/down exits. When mapless, `wander_clear_limit` (default 50, `0` = off) replaces `hunt_clear_limit`'s no-combat stop. |
 | `Hunt <target>` | Same roam, but only kills `<target>`: sends `kill <target>` in any room with a mob and moves on when the MUD answers "There is no `<target>` here." Overrides a self-targeting `autoattack_command`; a `{t}` one gets the target substituted. Note `hunt_clear_limit` still counts target-less rooms as "no combat" — raise it or set it to `0` for a long targeted sweep. |
 | `Hunt <target> <watch>` | As above, but the hunt **stops in place and alerts** when a mob line matching `<watch>` appears (bar in the main pane + tell sound + an ntfy push if `ntfy_topic` is set). Checked on room entry and after every kill (the post-kill glance) — before the attack and before the player-skip, so it never kills past the watch mob or misses one in a ceded room. Matched only against the italic `look_monster` lines, so chat can't false-alarm it. A watch mob that arrives *and leaves* mid-fight is missed. Both keywords are single words. |
 | `Fence <dir> [target] [watch]` | **The direction is the way you will *not* go.** Hunts in any direction from this room **except** `<dir>`, and **does** fight in the room you are standing in. `<dir>` must be a real exit of that room and may be a **named** one (`Fence leave`, `Fence enter`), not just a compass point. A Fence run is locked to one level — only the eight compass directions, no `u`, `d`, `enter` or `leave`, whatever `Toggle flat` says (the toggle itself is left untouched) — because another level usually means another difficulty band and a different setup. Typical use: speedrun in, step past the entrance room, then fence the way back, so the roam can neither wander out of the area nor return to a non-combat NPC at the door. Combines with the target/watch forms (`Fence se einherjer eihwaz`). Replaces `Hunt <dir>`, which meant the **opposite** (the direction to *start* in); that form is now refused with a pointer here. |
@@ -132,6 +133,7 @@ the MUD's room packet.
 | `Maproom` | Show full details for the current room. |
 | `Maprerate` | Re-send the rating request for the current room. |
 | `Mapnote <text>` / `Mapnote clear` | Attach/clear a note on the current room. |
+| `Mapoverland <name>` | Standing on an area-less overland room (Science/Fantasy overland, rated "Caution is Advised"), name every area-less room joined to it by compass exits as overland area `<name>` — hubs reached by portal/enter/leave stay out. Explore, Mapcheck, Mapwipe and the map pane then treat it like any area, and new overland rooms charted off it (Chart or Explore) join it automatically. Bare `Mapoverland` inside a named overland re-floods it to pick up rooms charted since. |
 | `Maplink <dir> [<command>] <destvnum>` | Manually chart an exit. |
 | `Mapunlink <dir>` / `Mapunlink <command>` | Remove a charted exit. |
 | `Mapfix <dir>` | Show the special-exit record for that direction. |
@@ -206,6 +208,7 @@ character.
 | `Reminder clear <id>` | Cancel one (`del`/`delete`/`cancel`/`rm` also accepted). |
 | `Reminder clear` / `Reminder clear all` | Cancel all, expired ones included. |
 | `Reminder clear expired` | Drop the already-fired ones, leaving pending reminders alone. |
+| `Craft` | 3s: open the Crafting panel (also Tools > Crafting...). Build countdowns, items ready to collect, tokens, souls and skills update live. The production tick, universal tokens, legacy XP, essence and locked-skill requirements fill in when you type `cscore` / `cenchant`. Alerts are switched with `Toggle cbuilt` (building finished), `cready` (ready to collect), `cwell` (Soul Well full), `crank` (skill ranked up) and `csound` (sound on alerts, off by default). |
 
 **Note on `Corpse`:** separate multiple commands with `/`, **not** the
 `;` separator — `;` would split the line before this command ever sees
@@ -231,12 +234,13 @@ Any layer can add more.
 | `#viking` | Open the Viking status window. |
 | `#vmarks` | List guild-map coordinate landmarks (POIs; needs `mip_map` on). `Go <name>` walks there, or click the Map tab. |
 | `VN <id> <start> <dest>` | Run a newbie fetch errand: accept `<id>`, walk to `<start>`, fetch, walk to `<dest>`, submit. |
-| `Vskills` | Send `vskills` and **read** it (rather than swallowing it) to refresh the Stats tab's GXP pools and per-skill training costs. Daler and the four pools stream live over MIP; the skill list updates on demand. |
-| `Missionlist` | Send `vtrade prices` + `vmission list`, then recommend which missions to accept for the highest total **net** daler (reward minus the market value of the goods delivered), without exceeding warehouse stock or your remaining daily quota. |
+| `Vskills` | Send `vskills` and **read** it (rather than swallowing it) to refresh the Skills tab's GXP pools and per-skill training costs. Daler and the four pools stream live over GMCP; the skill list updates on demand. |
+| `Missionlist` | Send `vtrade prices` + `vmission list`, then recommend which missions to accept for the highest total **net** daler (reward minus the goods delivered, valued at the best sell price any settlement lists on the live trade feed; the `vtrade prices` headline is only the fallback), without exceeding warehouse stock or your remaining daily quota. |
 | `Missionlist top5` | Ignore the quota; show the best five anyway. |
-| `VNlist [metric]` | Send `vtrade prices` + `vmission newbie` and recommend the highest-`metric` newbie errands up to the remaining daily quota. `metric` is `daler` (default — net value: daler plus the market value of the goods awarded) or one of `timber` `iron` `furs` `fish` `grain` `mead`. Newbie errands cost nothing to accept, so it is a plain top-N pick. |
+| `VNlist [metric]` | Send `vtrade prices` + `vmission newbie` and recommend the highest-`metric` newbie errands up to the remaining daily quota. `metric` is `daler` (default — net value: daler plus the goods awarded, valued at the best sell price any settlement lists, `vtrade prices` as fallback) or one of `timber` `iron` `furs` `fish` `grain` `mead`. Newbie errands cost nothing to accept, so it is a plain top-N pick. |
 | `VNlist top5` | Ignore the quota; show the best five. |
 | `VNlist clear` | Wipe the Newbie Errands section from the info pane without re-reading the board. |
+| `Herds` | Read `vlivestock market` at all 13 lineages in turn and buy the full quantity of every row with a `{tag}` (Purebred, Bountiful, Prolific, Hardy, ...), any species or breed. No room checks: the game refuses a buy when a pen is full. |
 | `#vperf` | Toggle the Viking BBE perf trace — packet rate, merge vs. render cost, per-tab render breakdown; reports every 5s. |
 
 ## Mob database
@@ -248,6 +252,10 @@ current room. Any character can read it.
 |---|---|
 | `Scan <name>` / `#mob <name>` | Search mobs by name; prints area, race, class, and aggression for up to 25 matches. |
 | `Scan` / `#mobs` | Report the total mob count. |
+| `#kills [name]` | Every kill is recorded as one line in `logs/kills.tsv` (opens in a spreadsheet): time, character, mob, who got the kill, rounds, XP, the crafting token and soul it paid, the mob's class if the mob database knows it, area and room. Shared by all your characters. |
+| `#kills` | This character's kill statistics: total kills, combat rounds, XP gained and per kill, tokens and souls collected, the top 3 kills by XP and the last 10 kills. |
+| `#kills all` | The same report across every character. |
+| `#kills mobs [name]` | Kills grouped by mob and payout, with the count and average rounds; a name filters. |
 
 ## Combat, stats, debugging
 

@@ -110,6 +110,10 @@
       "command": "out",
       "recursion_limit": 0,
       "_note": "MUD-forced escape loop: spam 'out' until it succeeds (self-terminates when the message stops). recursion_limit 0 = unlimited + exempt from the flood breaker."
+    },
+    {
+      "pattern": "flames SCORCH the hell out of you! You have to retreat against",
+      "command": "vortex"
     }
   ],
   "setup_commands": [

@@ -34,6 +34,15 @@ def _spawn_detached(arg=None):
         pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
         if os.path.exists(pythonw):
             cmd[0] = pythonw
+        # Windows only lets a new window take focus if its launcher still
+        # has it - and the picker (or the client doing Switch Character)
+        # exits right after this, so the new client opened behind and
+        # typing went to whatever was there. Hand the right on first.
+        try:
+            import ctypes
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)   # ASFW_ANY
+        except (AttributeError, OSError):
+            pass
         flags = (subprocess.DETACHED_PROCESS
                  | subprocess.CREATE_NEW_PROCESS_GROUP)
         subprocess.Popen(cmd, creationflags=flags, close_fds=True,

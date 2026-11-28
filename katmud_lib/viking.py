@@ -460,19 +460,25 @@ def parse_build_res(value):
     return out
 
 
-def parse_construction(value):
-    """BUILDS 'name|tier|a|b|secs_remaining|secs_total|resources' -> dict
-    for the building currently under construction, or None. (Fields a/b -
-    both 23 in samples - are unidentified and not shown.)"""
-    f = value.split("|")
-    if len(f) < 6 or not f[0]:
-        return None
-    try:
-        return {"name": f[0], "tier": f[1], "remaining": int(f[4]),
-                "total": int(f[5]),
-                "resources": parse_build_res(f[6]) if len(f) > 6 else []}
-    except ValueError:
-        return None
+def parse_constructions(value, now=None):
+    """BUILDS 'id|tier|due_epoch|total|resources;...' (built from GMCP
+    Guild.City `builds` by gmcp_bbe_values) -> one dict per building
+    under construction. remaining is None for a build that has not
+    started (due -1: still short of materials)."""
+    now = time.time() if now is None else now
+    out = []
+    for f in (e.split("|") for e in value.split(";")):
+        if len(f) < 5 or not f[0]:
+            continue
+        try:
+            due, total = int(float(f[2])), int(f[3])
+        except ValueError:
+            continue
+        out.append({"name": f[0], "tier": f[1],
+                    "remaining": max(0, int(due - now)) if due >= 0
+                    else None,
+                    "total": total, "resources": parse_build_res(f[4])})
+    return out
 
 
 
@@ -672,6 +678,24 @@ def parse_vtrade_stock(lines):
     return totals
 
 
+# The caps the player sets per good, shown only on that good's stock
+# line: 'Cheese  400 units total (cap 400)' (`vtrade stock`, 2026-10-10).
+_VTRADE_CAP_RE = re.compile(
+    r"^-~\*\s+([A-Za-z]+(?: [A-Za-z]+)*)\s+[\d,]+\s+units total"
+    r"\s+\(cap ([\d,]+)\)", re.IGNORECASE)
+
+
+def parse_vtrade_caps(lines):
+    """A `vtrade stock` readout -> {good: cap} for the goods the player
+    has capped. A good with no '(cap N)' is uncapped and absent."""
+    caps = {}
+    for line in lines:
+        m = _VTRADE_CAP_RE.match(line)
+        if m:
+            caps[_canon_good(m.group(1))] = int(m.group(2).replace(",", ""))
+    return caps
+
+
 VTRADE_PRICE_RE = re.compile(
     r"^-~\*\s+([A-Za-z]+(?: [A-Za-z]+)*)\s+([\d,]+)\s+daler\b",
     re.IGNORECASE)
@@ -838,6 +862,21 @@ def goods_value(goods, prices):
     """[(qty, good), ...] -> total daler value at current market prices
     (see parse_vtrade_prices). A good missing from `prices` counts 0."""
     return sum(q * prices.get(g, 0) for q, g in goods)
+
+
+def best_sell_prices(state):
+    """{good: the most any city pays} off the live TGOODS feed, demand or
+    not - the same ceiling as sell_plan's max_sell. The `vtrade prices`
+    headline runs well under it (Fine Furs 2026-10-22: 42 vs 58), so
+    Missionlist/VNlist value goods at this and keep the headline only as
+    a fallback. Matches the `vtrade goods <good>` SELL column (checked
+    against the 2026-09-23 log)."""
+    best = {}
+    for _hid, goods in parse_tgoods(state.get("TGOODS", "")):
+        for good, _lvl, _sup, _dem, _buy, sell in goods:
+            if sell and sell > best.get(good, 0):
+                best[good] = sell
+    return best
 
 
 # --- `vmission list` board capture + pick optimizer (Missionlist) -----
@@ -1147,7 +1186,7 @@ PRODUCTION_KEYS = ("PRODUCTION", "BUILDS", "BUILDINGS",
 # Skills tab: the GXP pools (with their per-skill costs from `vskills`)
 # and the rotating god power.
 SKILLS_KEYS = ("DALER", "VIS", "KAP", "SOE", "AUD", "GOD_POWER",
-               "GOD_POWER_NEXT", "GOD_POWER_FOCUS")
+               "GOD_POWER_NEXT", "GOD_POWER_FOCUS", "GOD_POWER_END")
 
 RAIDS_KEYS = ("SHIPS", "RTARGETS", "HEAT")
 
@@ -1384,6 +1423,30 @@ def parse_lmarket(value):
     return out
 
 
+# The 13 words `vlivestock market|buy` are typed with, from a
+# 2026-10-23 capture. Some are
+# the city, not the lineage (eiriksby for Eiriksson, imaird for Ui Imair);
+# `buy eiriksby` worked, so the city word is accepted by buy too.
+LIVESTOCK_MARKETS = ("lodbrok", "eiriksby", "imaird", "rurikid",
+                     "harfagre", "yngling", "skallagrim", "stenkil",
+                     "sverker", "eric", "munso", "skjoldung", "sigurdsson")
+
+# '-~* 6   Sheep        Spelsau         Qty: 1   {Purebred}          *~-'
+LMARKET_TAGGED_RE = re.compile(
+    r"^-~\*\s+(\d+)\s+\S+\s+.+?\s+Qty:\s*(\d+)\s+\{([^}]+)\}")
+
+
+def tagged_market_rows(lines):
+    """A `vlivestock market <lineage>` readout -> [(slot, qty, tag)] for
+    every row carrying a {tag}. slot is the '#' `vlivestock buy` wants."""
+    out = []
+    for line in lines:
+        m = LMARKET_TAGGED_RE.match(line.strip())
+        if m:
+            out.append((int(m.group(1)), int(m.group(2)), m.group(3)))
+    return out
+
+
 def lineage_names(state):
     """LMARKET's lineage ids -> LINEAGE names, read off STANDINGS.
 
@@ -1615,12 +1678,14 @@ RAID_UNITS = 38
 RAID_LINEAGE_MULT = 2
 
 
-def raid_targets(state, never=()):
+def raid_targets(state, never=(), caps=None):
     """Rank the raid targets: (lineage, historical), each a list of
-    {name, g1, g2, p1, p2, value} best first. A good is valued at the
-    best price any settlement lists right now (None if none does - it
+    {name, g1, g2, p1, p2, full, value} best first. A good is valued at
+    the best price any settlement lists right now (None if none does - it
     counts 0). `never` (case-insensitive names) drops lineage cities you
-    will not raid."""
+    will not raid. `caps` ({good: cap}, from parse_vtrade_caps) counts a
+    capped good only up to the room left under its cap; `full` lists the
+    goods with no room at all."""
     best = {}
     for _hid, goods in parse_tgoods(state.get("TGOODS", "")):
         for good, _lvl, _sup, _dem, _buy, sell in goods:
@@ -1632,6 +1697,13 @@ def raid_targets(state, never=()):
     # re-confirmed 2026-10-10: Birka raided -> only slot 11 rose, to 81)
     heats = parse_heat(state.get("HEAT", ""))
     city_heat = {c.lower(): h for c, h in zip(HEAT_CITIES, heats)}
+    caps = caps or {}
+    held = stock_totals(state)
+
+    def units(good, mult):
+        if good not in caps:
+            return mult * RAID_UNITS
+        return max(0, min(mult * RAID_UNITS, caps[good] - held.get(good, 0)))
 
     def rank(group, mult):
         rows = []
@@ -1639,8 +1711,10 @@ def raid_targets(state, never=()):
             if name.lower() in skip:
                 continue
             p1, p2 = best.get(g1), best.get(g2)
-            value = mult * (RAID_DALER + RAID_UNITS * ((p1 or 0) + (p2 or 0)))
+            u1, u2 = units(g1, mult), units(g2, mult)
+            value = (mult * RAID_DALER + u1 * (p1 or 0) + u2 * (p2 or 0))
             row = {"name": name, "g1": g1, "g2": g2, "p1": p1, "p2": p2,
+                   "full": [g for g, u in ((g1, u1), (g2, u2)) if u == 0],
                    "value": value}
             if mult == RAID_LINEAGE_MULT:
                 row["heat"] = city_heat.get(name.lower())
@@ -2392,8 +2466,9 @@ def merge_settlements(read):
 def map_landmarks(state):
     """name(lowercased) -> (x, y, label), the POIs to walk to.
 
-    Live VMAPL first. Since 2026-09-15 no GMCP package carries VMAPL, so
-    that returns nothing and WORLD_POIS stands in - but only for entries
+    Live VMAPL first (GMCP Guild.Map.landmarks, one chunk per sweep, so
+    it fills in over the first sweeps after login). WORLD_POIS stands in until
+    it arrives - but only for entries
     whose cell STILL CARRIES THE RIGHT GLYPH in the live VMR grid.
 
     That check is the whole safety of the fallback. The map was re-
@@ -2433,8 +2508,9 @@ def map_glyph_pois(state):
 
     A fallback for naming, NOT a replacement: the grid says where the
     features are and what glyph each draws with, never what any of them
-    is called. VMAPL is the only feed that ever carried names and no
-    GMCP package sends it, so `Go` can reach these by coordinate only.
+    is called. VMAPL is the only feed that carries names (GMCP
+    Guild.Map.landmarks), so without it `Go` reaches these by coordinate
+    only.
 
     What the glyphs mean is NOT pinned. The one datum: the lone 'M' at
     (35,17) is the Midgard ENTRANCE - the player walked there 2026-09-15
@@ -2811,9 +2887,13 @@ GMCP_VOYAGE_FIELDS = ("state", "ship_id", "ship_name", "contract_name",
                       "steps_sailed", "next_move_in", "threat_name",
                       "threat_level", "threat_pressure", "paused_type",
                       "weather_key", "captain_style", "ship_identity")
-GMCP_HIRD_FIELDS = ("id", "name", "level", "age", "status", "mode",
-                    "loyalty", "atk", "def", "arm", "wpn", "champ",
-                    "hired")
+# In MIP's HIRD order, which the People tab reads by position: id, name,
+# location, level, three stats, hired, age, stance. Fields 0-3 and 7-9
+# are pinned to MIP records (`city_pool|39|...|1781145377|young|
+# offensive`); which stat sat in 4-6 is not, and nothing reads them.
+GMCP_HIRD_FIELDS = ("id", "name", "status", "level", "atk", "def",
+                    "loyalty", "hired", "age", "mode", "arm", "wpn",
+                    "champ")
 GMCP_BOND_FIELDS = ("a", "b", "ticks", "tier")
 GMCP_RAIDLOG_FIELDS = ("ship", "target", "daler", "thralls", "lost")
 GMCP_FARM_FIELDS = ("coord", "name", "time_left", "fertilized",
@@ -2912,8 +2992,18 @@ def gmcp_bbe_values(pkg, data):
                                + 2 * plan.get("margin", COLONY_INTERIOR_OFFSET))
         if isinstance(data.get("cityplan_perks"), str):
             out["CPP"] = data["cityplan_perks"]
-        for key, gk in (("BDMG", "bdmg"), ("BUILDS", "builds"),
-                        ("RBUILD", "rbuild")):
+        builds = data.get("builds")
+        if isinstance(builds, list):
+            # logs/gmcp_20261017_091444.log: sent once, not re-sent as it
+            # ticks, so `secs` becomes a due time for the client to count
+            # down to. secs -1 = not started (short of materials).
+            out["BUILDS"] = ";".join(
+                "%s|%s|%d|%s|%s" % (
+                    b.get("id", ""), b.get("tier", ""),
+                    time.time() + b["secs"] if b.get("secs", -1) >= 0
+                    else -1, b.get("total", 0), b.get("detail", ""))
+                for b in builds if isinstance(b, dict))
+        for key, gk in (("BDMG", "bdmg"), ("RBUILD", "rbuild")):
             v = data.get(gk)
             if isinstance(v, str) and v.strip():
                 out[key] = v
@@ -2992,6 +3082,32 @@ def gmcp_bbe_values(pkg, data):
                 for bbe, src in ((key, gk), ("M" + key, "m" + gk)):
                     if isinstance(pts.get(src), int):
                         out[bbe] = str(pts[src])
+        # The four GXP pools the Skills tab shows. BBE sent them as VIS/
+        # KAP/SOE/AUD; GMCP's `gxp` page uses the subguild names. Pinned
+        # to a 2026-10-24 capture where `gs` printed Visindi/Kappi/Soemd/
+        # Audr 3,103/7,127/2,067/10,608 right after gxp.vitka/viga/drotta/
+        # buandi sent the same four numbers.
+        # ENN, the Stats tab's enemy: the mob's name, or "None" out of a
+        # fight - the same values MIP's ENN carried.
+        tgt = data.get("target")
+        if isinstance(tgt, dict) and isinstance(tgt.get("name"), str):
+            out["ENN"] = tgt["name"]
+        # The god in power. MIP's GOD_POWER_NEXT was a countdown it pushed
+        # every few seconds; GMCP sends `expires_at` once, at login and on
+        # a change, so the Skills tab counts down to it itself.
+        god = data.get("god")
+        if isinstance(god, dict) and god.get("name"):
+            out["GOD_POWER"] = str(god["name"])
+            if god.get("focus"):
+                out["GOD_POWER_FOCUS"] = str(god["focus"])
+            if isinstance(god.get("expires_at"), int):
+                out["GOD_POWER_END"] = str(god["expires_at"])
+        gxp = data.get("gxp")
+        if isinstance(gxp, dict):
+            for bbe, gk in (("VIS", "vitka"), ("KAP", "viga"),
+                            ("SOE", "drotta"), ("AUD", "buandi")):
+                if isinstance(gxp.get(gk), int):
+                    out[bbe] = str(gxp[gk])
         hp = data.get("hp")
         if isinstance(hp, dict):
             for bbe, gk in (("HP", "cur"), ("MHP", "max"),
@@ -3248,6 +3364,16 @@ def gmcp_bbe_rows(pkg, data):
                 if rec:
                     out.setdefault("HIRD", []).append(
                         ("", str(h["id"]), rec))
+        # Since 2026-10 the roster rotates: each sweep carries one window
+        # of three, `hird_from` 0/3/6/9 (logs/gmcp_20261017_091444.log).
+        # The offset rides an earlier page than the rows, so the client
+        # carries it forward; each window replaces only itself.
+        for i, h in enumerate(data.get("hird_page") or []):
+            rec = isinstance(h, dict) and _req(h, GMCP_HIRD_FIELDS)
+            if rec:
+                out.setdefault("HIRD", []).append(
+                    ("%03d" % (data.get("hird_from") or 0),
+                     "%03d%03d" % (page, i), rec))
         for b in data.get("bonds") or []:
             rec = isinstance(b, dict) and _req(b, GMCP_BOND_FIELDS)
             if rec:
@@ -3293,6 +3419,26 @@ def gmcp_bbe_rows(pkg, data):
                 for i, r in enumerate(rows):
                     out.setdefault(key, []).append(
                         ("", "%03d%03d" % (page, i), str(r)))
+        # VMAPL, the named POIs. Sent from 2026-09-22 as `landmark_chunk`
+        # N of `landmark_chunks`, one chunk per sweep, the chunk number on
+        # the sweep's first page (carried forward by the client like
+        # hird_from). Each chunk replaces only itself.
+        for i, lm in enumerate(data.get("landmarks") or []):
+            rec = isinstance(lm, dict) and _req(lm, ("type", "name", "x",
+                                                     "y", "owner"))
+            if rec:
+                out.setdefault("VMAPL", []).append(
+                    ("%03d" % (data.get("landmark_chunk") or 0),
+                     "%03d%03d" % (page, i), rec))
+    elif pkg == "Guild.Settlement":
+        # SEVENTS 'epoch|text;...', newest first as the wire sends it.
+        # The mud cuts each msg at 128 characters (the tick summary ends
+        # 'Income: +39074 d'); that is the mud's text, not a seam.
+        for i, ev in enumerate(data.get("sevents") or []):
+            if isinstance(ev, dict) and "ts" in ev and "msg" in ev:
+                out.setdefault("SEVENTS", []).append(
+                    ("", "%03d%03d" % (page, i),
+                     "%s|%s" % (ev["ts"], ev["msg"])))
     elif pkg == "Guild.CityBuildings":
         for c in data.get("cityplan_buildings") or []:
             if not isinstance(c, dict):
@@ -3387,7 +3533,10 @@ def join_rows(key, store):
         body = [r for g in sorted(store) if g != "0"
                 for r in store[g].values()]
         return "|".join(head + [",".join(body)]) if head else ""
-    if key == "FARM":
+    if key in ("FARM", "HIRD", "VMAPL"):
+        # HIRD and VMAPL arrive one window per sweep, from wherever the
+        # rotation stood at connect; sorted, chunk 1 (Midgard and the
+        # lineage cities) leads.
         return ";".join(r for grp in sorted(store)
                         for r in store[grp].values())
     if key in ("HERDS", "BUILDINGS"):
@@ -4094,6 +4243,7 @@ class VikingStatus(tk.Toplevel):
         txt.tag_configure("gold", foreground="#e0b94a")
         txt.tag_configure("cyan", foreground="#6fb6d6")
         txt.tag_configure("cost", foreground="#88aacc")
+        txt.tag_configure("cost_ok", foreground="#46c246")
         self.skills_txt = txt
 
     def _build_bonds(self, frame):
@@ -4724,7 +4874,12 @@ class VikingStatus(tk.Toplevel):
             if st.get("NEXTTICK"):
                 self._row(txt, "  Next stock tick", "dim",
                           fmt_secs(st["NEXTTICK"]), "cyan")
-            for good, batches in stock.items():
+            # Same order as the Goods tab's subtabs; goods not in stock
+            # show 0, and any good the groups don't know follows them.
+            order = [g for _grp, goods in GOOD_GROUPS for g in goods]
+            order += [g for g in stock if g not in order]
+            for good in order:
+                batches = stock.get(good)
                 # Amber was retired from the game (replaced by sunstone)
                 # but old stock still rides the WSTOCK feed. The MUD's own
                 # `vtrade stock` hides the row while still counting it
@@ -4736,6 +4891,10 @@ class VikingStatus(tk.Toplevel):
                 gtag = "good_" + good
                 if gtag not in txt.tag_names():
                     gtag = "val"
+                if not batches:
+                    txt.insert("end", f"  {good:<12}", gtag)
+                    txt.insert("end", f"{'':<11}{0:>5}\n", "dim")
+                    continue
                 for i, (amt, fresh, grade) in enumerate(
                         sorted(batches, key=lambda b: -b[1])):
                     band_i = next(j for j, (lo, _l, _c)
@@ -4840,7 +4999,8 @@ class VikingStatus(tk.Toplevel):
             # Ranked by what a raid brings home: daler + RAID_UNITS of each
             # good at the best price listed anywhere (raid_targets).
             never = getattr(self, "raid_never", ())
-            lineage, historical = raid_targets(st, never)
+            lineage, historical = raid_targets(
+                st, never, getattr(self, "raid_caps", None))
             for label, note, group in (
                     ("Historical Targets",
                      f"value/ship = {RAID_DALER} daler + {RAID_UNITS} of "
@@ -4861,6 +5021,9 @@ class VikingStatus(tk.Toplevel):
                     txt.insert("end", f"~{t['value']:>7,}", "gold")
                     if t.get("heat"):
                         txt.insert("end", f"  heat {t['heat']}%", "dim")
+                    if t["full"]:
+                        txt.insert("end", "  full: " + ", ".join(
+                            pretty_name(g) for g in t["full"]), "dim")
                     txt.insert("end", "\n")
             if never:
                 txt.insert("end", "  never raided: "
@@ -5113,6 +5276,11 @@ class VikingStatus(tk.Toplevel):
         txt.insert("end", fresh_bar(pct, 14), stat_band(pct))
         txt.insert("end", f"{cur:>6}/{mx}\n", "num")
 
+    def set_raid_caps(self, caps):
+        """Fresh per-good warehouse caps: the raid ranking needs them."""
+        self.raid_caps = caps
+        self._render_raids(self.state_data)
+
     def set_bands(self, bands):
         """Fresh band data: the sell/wait rules need it."""
         self.bands = bands
@@ -5123,8 +5291,11 @@ class VikingStatus(tk.Toplevel):
 
     def set_vskills(self, data):
         """Store the latest parsed `vskills` (see parse_vskills) and re-render
-        the Stats tab so the GXP skill costs show immediately."""
+        the Skills tab (the GXP skill costs) and the Stats tab (the guild
+        level it computes from them) so both show immediately."""
         self.vskills = data
+        if self.skills_txt is not None:
+            self._render_skills(self.state_data)
         if self.stats_txt is not None:
             self._render_stats(self.state_data)
 
@@ -5152,9 +5323,10 @@ class VikingStatus(tk.Toplevel):
             daler = self.vskills.get("daler")
         if daler is not None:
             try:
-                txt.insert("end", f"  Daler: {int(daler):,}\n", "gold")
+                daler = int(daler)
+                txt.insert("end", f"  Daler: {daler:,}\n", "gold")
             except (TypeError, ValueError):
-                pass
+                daler = None
         if not self.vskills or not self.vskills.get("trees"):
             txt.insert("end",
                        "  Send `Vskills` to load skill costs.\n", "dim")
@@ -5173,7 +5345,13 @@ class VikingStatus(tk.Toplevel):
                     cost = f"   {sk['saga']:,}"
                     if sk["daler"]:
                         cost += f" ({sk['daler']:,})"
-                    txt.insert("end", cost + "\n", "cost")
+                    # Green once both the pool and the daler cover it; an
+                    # unknown daler total stays blue.
+                    ok = pts >= sk["saga"] and (
+                        not sk["daler"]
+                        or (daler is not None and daler >= sk["daler"]))
+                    txt.insert("end", cost + "\n",
+                               "cost_ok" if ok else "cost")
 
     def _glvl_precise(self):
         """Guild level = sum of all skill levels / 4 (GAME FACT),
@@ -5199,9 +5377,12 @@ class VikingStatus(tk.Toplevel):
             txt.insert("end", "\nActive God\n", "sec")
             txt.insert("end", "  In Power: ", "dim")
             txt.insert("end", god + "\n", "val")
-            if st.get("GOD_POWER_NEXT"):
+            left = st.get("GOD_POWER_NEXT")
+            if st.get("GOD_POWER_END"):
+                left = int(st["GOD_POWER_END"]) - int(time.time())
+            if left:
                 self._row(txt, "  Resets In:", "dim",
-                          fmt_secs(st["GOD_POWER_NEXT"]), "cyan")
+                          fmt_secs(left), "cyan")
             if st.get("GOD_POWER_FOCUS"):
                 self._row(txt, "  Focus:", "dim",
                           st["GOD_POWER_FOCUS"], "val")
@@ -5213,12 +5394,9 @@ class VikingStatus(tk.Toplevel):
         if txt is None:
             return
         pos = self._redraw_begin(txt)
-        if st.get("LIN") or st.get("GLVL"):
-            txt.insert("end", st.get("LIN", "?"), "sec")
-            glvl = self._glvl_precise() or st.get("GLVL")
-            if glvl:
-                txt.insert("end", f"   Guild Level {glvl}", "dim")
-            txt.insert("end", "\n")
+        glvl = self._glvl_precise() or st.get("GLVL")
+        if glvl:
+            txt.insert("end", f"Guild Level {glvl}\n", "dim")
         txt.insert("end", "Resources ", "sec")
         txt.insert("end", "(abbrevs as the MUD sends them)\n", "dim")
         for name in STATS_RESOURCES:
@@ -5402,6 +5580,15 @@ class VikingStatus(tk.Toplevel):
                           f"{tier} ({pts:,})", "cyan")
         self._redraw_end(txt, pos)
 
+    def tick_builds(self):
+        """Redraw Production once a second while a build counts down -
+        the wire sends `builds` once, so the countdown is the client's."""
+        if self.production_txt is None or not self.state_data:
+            return
+        if any(c["remaining"] for c in parse_constructions(
+                self.state_data.get("BUILDS", ""))):
+            self._render_production(self.state_data)
+
     def _render_production(self, st):
         txt = self.production_txt
         if txt is None:
@@ -5419,18 +5606,23 @@ class VikingStatus(tk.Toplevel):
                 txt.insert("end", line.rstrip() + "\n", "val")
 
         txt.insert("end", "Under Construction\n", "sec")
-        con = parse_construction(st.get("BUILDS", ""))
-        if not con:
+        cons = parse_constructions(st.get("BUILDS", ""))
+        if not cons:
             txt.insert("end", "  Nothing being built\n", "dim")
-        else:
-            self._row(txt, f"  {pretty_name(con['name'])} → "
-                      f"T{con['tier']}", "val",
-                      f"{fmt_secs(con['remaining'])} left", "cyan")
-            done = (con["total"] - con["remaining"])
-            pct = int(100 * done / con["total"]) if con["total"] else 0
-            txt.insert("end", "    ", "dim")
-            txt.insert("end", fresh_bar(pct, 14), stat_band(pct))
-            txt.insert("end", f" {pct}%\n", "num")
+        for con in cons:
+            if con["remaining"] is None:
+                self._row(txt, f"  {pretty_name(con['name'])} → "
+                          f"T{con['tier']}", "val",
+                          "waiting on materials", "dim")
+            else:
+                self._row(txt, f"  {pretty_name(con['name'])} → "
+                          f"T{con['tier']}", "val",
+                          f"{fmt_secs(con['remaining'])} left", "cyan")
+                done = (con["total"] - con["remaining"])
+                pct = int(100 * done / con["total"]) if con["total"] else 0
+                txt.insert("end", "    ", "dim")
+                txt.insert("end", fresh_bar(pct, 14), stat_band(pct))
+                txt.insert("end", f" {pct}%\n", "num")
             if con["resources"]:
                 txt.insert("end", "    ", "dim")
                 for good, have, need in con["resources"]:
