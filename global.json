@@ -78,6 +78,10 @@
     {
       "pattern": "You have to retreat against the onslaught of fire!",
       "command": "vortex"
+    },
+    {
+      "pattern": "To do so, type: (.+?)\\s*$",
+      "command": "\\1"
     }
   ],
   "gags": [],
