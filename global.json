@@ -82,6 +82,24 @@
     {
       "pattern": "To do so, type: (.+?)\\s*$",
       "command": "\\1"
+    },
+    {
+      "pattern": "A voice whispers in your mind.  You may proceed.",
+      "command": "continue;bow"
+    },
+    {
+      "pattern": "Death produces a thick book from beneath his robes:",
+      "command": "#stop"
+    }
+  ],
+  "highlights": [
+    {
+      "pattern": "^\\w+ hit .+ so hard that a dragon scale is knocked free!",
+      "color": "#ffff00"
+    },
+    {
+      "pattern": "You have never been here before\\.",
+      "color": "#ffff00"
     }
   ],
   "gags": [],
