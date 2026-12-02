@@ -3687,6 +3687,25 @@ def settler_line(state):
     return " | ".join(parts)
 
 
+def raid_line(state, elapsed=0):
+    """Info-pane line: longships out raiding / repairing / upgrading, each
+    group with its soonest return counted down `elapsed` seconds from the
+    SHIPS sweep (the phone strip's 'Raid:' line). None before any fleet
+    feed has arrived."""
+    if "SHIPS" not in state:
+        return None
+    ships = parse_ships(state["SHIPS"])
+    parts = []
+    for st, word in (("raiding", "out"), ("repairing", "repairing"),
+                     ("upgrading", "upgrading")):
+        secs = [_settlerx_int([s["secs"]], 0) for s in ships
+                if s["state"] == st]
+        if secs:
+            parts.append(f"{len(secs)} {word} "
+                         f"({fmt_secs(max(0, min(secs) - int(elapsed)))})")
+    return "Raid: " + (" ".join(parts) or "all docked")
+
+
 def voyage_line(state, next_in=None):
     """One-line voyage summary for the client's info pane, mirroring the
     tail of `vvoyage status`:
@@ -3738,6 +3757,22 @@ def voyage_line(state, next_in=None):
     if nxt.isdigit() and int(nxt) > 0:
         parts.append(f"arrival in {fmt_secs(nxt)}")
     return ", ".join(parts)
+
+
+def campaign_line(camp, next_in):
+    """Info-pane line for a war campaign (GMCP Guild.Info `campaign`):
+    the town and `next_in`, the client's countdown off march_eta (secs to
+    the host's next tile). None without an active campaign.
+
+    NOT wire-confirmed: what march_eta reads once the host stops, and
+    whether `active` drops to 0 (or the block just stops) when the
+    campaign ends - the one capture is mid-march."""
+    if not camp or not camp.get("active"):
+        return None
+    head = f"Campaign {camp.get('town') or '?'}"
+    if next_in and next_in > 0:
+        return f"{head}: next tile in {fmt_secs(next_in)}"
+    return head
 
 
 # The Viking hpbar. Source 1 (frequent): the BBE resource keys when

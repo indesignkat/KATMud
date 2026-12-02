@@ -503,6 +503,8 @@ class MudClient:
         self._viking_voyage = {}        # voyage + voyage_meta, merged
         self._viking_gmcp_window = {}   # hird_from / landmark_chunk
         self._voyage_due = None         # next voyage arrival (time.time())
+        self._viking_campaign = {}      # merged GMCP Guild.Info campaign
+        self._campaign_due = None       # host's next campaign tile (time)
         self._settler_line = None       # last info-pane edict/action line
         # Cube: the masked-exit cube explorer (see cmd_cube)
         self._cube_on = False
@@ -537,6 +539,8 @@ class MudClient:
         self.help_win = None
         self.viking_spells = ""         # active-spell status line
         self._voyage_line = None        # last info-pane voyage summary
+        self._ships_at = None           # when the last SHIPS sweep landed
+        self._raid_line = None          # last info-pane raid summary
         self.viking_skills = None       # last parsed `vskills` (skill costs)
         self._vskills_capture = False   # arming flag while reading `vskills`
         self._vskills_lines = []        # accumulated `vskills` output lines
@@ -2093,6 +2097,8 @@ class MudClient:
         self._viking_voyage = {}
         self._viking_gmcp_window = {}
         self._voyage_due = None
+        self._viking_campaign = {}
+        self._campaign_due = None
         self._viking_map_dims = {}
         # A stated maximum is only authoritative while GMCP is actually
         # running: a reconnect that never negotiates it must fall back to
@@ -10504,6 +10510,16 @@ class MudClient:
         currency bookkeeping. Vikings send Guild.Info too, as
         {guild, age}, hence the guild gate."""
         if isinstance(data, dict) and self.guild.lower() == "vikings":
+            camp = data.get("campaign")
+            if isinstance(camp, dict):
+                # War campaign: march_eta = secs to the host's next tile,
+                # counted down client-side like the voyage arrival.
+                self._viking_campaign.update(camp)
+                eta = camp.get("march_eta")
+                if isinstance(eta, (int, float)):
+                    self._campaign_due = (time.time() + eta if eta > 0
+                                          else None)
+                self.update_info()
             self._viking_gmcp("Guild.Info", data)
             return
         # Angel `gxp` = % to the next station (gs's GXP:, unrounded). It
@@ -10943,6 +10959,9 @@ class MudClient:
             self.show_status()
         self._refresh_voyage_line(upd)
         self._refresh_settler_line(upd)
+        if "SHIPS" in upd:
+            self._ships_at = time.time()
+            self._refresh_raid_line(time.time())
         if self.viking_win is not None and self.viking_win.winfo_exists():
             self.viking_win.update_state(self.viking_state, upd)
 
@@ -10959,6 +10978,19 @@ class MudClient:
         # that adds an __init__ attribute must not raise here.
         if line != getattr(self, "_voyage_line", None):
             self._voyage_line = line
+            self.update_info()
+
+    def _raid_text(self, now):
+        at = getattr(self, "_ships_at", None)
+        return viking.raid_line(self.viking_state,
+                                elapsed=now - at if at else 0)
+
+    def _refresh_raid_line(self, now):
+        """Redraw the info pane when the raid line's text changes: on a
+        SHIPS sweep, and from the tick as its countdowns run down."""
+        line = self._raid_text(now)
+        if line != getattr(self, "_raid_line", None):
+            self._raid_line = line
             self.update_info()
 
     def _refresh_settler_line(self, upd):
@@ -11883,6 +11915,9 @@ class MudClient:
             self.show_status()
         self._refresh_voyage_line(upd)
         self._refresh_settler_line(upd)
+        if "SHIPS" in upd:
+            self._ships_at = time.time()
+            self._refresh_raid_line(time.time())
         if not self.vperf:
             if self.viking_win is not None and \
                     self.viking_win.winfo_exists():
@@ -12691,18 +12726,19 @@ class MudClient:
             self.write_local(f"Not tracking '{name}'.", "#cc9933")
 
     # ---- Reagents restock (Necromancer) --------------------------------
-    _REAGENTS_TARGET = 999          # buy each reagent up to this
+    _REAGENTS_TARGET = {"3s": 1999}  # buy each reagent up to this; 999 elsewhere
     _REAGENTS_SKIP = {"bloodmoss"}  # not bought via the shop
 
     def cmd_reagents(self, arg):
         """Necromancer: `gs`, then buy each reagent up to a target (default
-        999, override `Reagents <n>`), skipping bloodmoss. Buy amounts come
-        from the FRESH gs counts captured into self._reagents_have."""
+        1999 on 3s, 999 on 3k; override `Reagents <n>`), skipping bloodmoss.
+        Buy amounts come from the FRESH gs counts captured into
+        self._reagents_have."""
         if self.guild.lower() != "necromancers":
             self.write_local("Reagents is a Necromancer command.", "#cc9933")
             return
         a = arg.strip()
-        target = self._REAGENTS_TARGET
+        target = self._REAGENTS_TARGET.get(self.mud, 999)
         if a:
             if not a.isdigit():
                 self.write_local("Usage: Reagents [target]  (e.g. Reagents "
@@ -14154,9 +14190,11 @@ class MudClient:
         ("_last_tick_error", lambda: None),
         ("_cart_cd_until", lambda: None),
         ("_viking_voyage", dict), ("_voyage_due", lambda: None),
+        ("_viking_campaign", dict), ("_campaign_due", lambda: None),
         ("_viking_gmcp_window", dict),
         ("_bands_lines", lambda: None), ("_vtrade_bands", dict),
         ("_settler_line", lambda: None),
+        ("_ships_at", lambda: None), ("_raid_line", lambda: None),
         ("_cube_on", lambda: False), ("_cube_job", lambda: None),
         ("_cube_map", lambda: None), ("_cube_last", lambda: None),
         ("_cube_pending", lambda: None), ("_cube_fought", lambda: False),
@@ -14306,9 +14344,12 @@ class MudClient:
                 self.viking_win.winfo_exists() and \
                 hasattr(self.viking_win, "tick_builds"):
             self.viking_win.tick_builds()
+        if self.guild.lower() == "vikings":
+            self._refresh_raid_line(now)
         due = getattr(self, "_voyage_due", None)
+        cdue = getattr(self, "_campaign_due", None)
         if self._reminders_cache or self._cart_cd_until is not None or \
-                (due and now < due + 2):
+                (due and now < due + 2) or (cdue and now < cdue + 2):
             # keep the info-pane countdowns live
             self.update_info()
         self._write_webstate(now)
@@ -15963,6 +16004,15 @@ class MudClient:
             settler = viking.settler_line(self.viking_state)
             if settler:
                 lines.append(settler)
+            raid = self._raid_text(time.time())
+            if raid:
+                lines.append(raid)
+            due = getattr(self, "_campaign_due", None)
+            camp = viking.campaign_line(
+                getattr(self, "_viking_campaign", {}),
+                max(0, int(due - time.time())) if due else None)
+            if camp:
+                lines.append(camp)
         if self.guild.lower() == "gentech" and self._gentech_line:
             lines.append(self._gentech_line)
         if self.guild.lower() == "monks" and self.monk.get("peace_level"):
