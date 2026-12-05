@@ -2621,6 +2621,69 @@ def parse_vskills(lines):
         if md:
             daler = _vsk_num(md.group(1))
     return {"daler": daler, "trees": trees}
+
+
+def pool_points(st, vskills, pool):
+    """Current points for a GXP pool: the live state value if we have it
+    (GMCP gxp page), else the value captured from the last `vskills` read."""
+    key = POOL_MIP.get(pool)
+    if key and key in st:
+        try:
+            return int(st[key])
+        except (TypeError, ValueError):
+            pass
+    for tree in (vskills or {}).get("trees", []):
+        if tree["pool"] == pool:
+            return tree["points"]
+    return 0
+
+
+def track_skill(vskills, st, name):
+    """Track's view of one skill (name matched case-insensitively) -> None
+    if vskills isn't loaded or has no such skill, else {"pool", "saga",
+    "daler", "need_saga", "need_daler", "maxed"}. need_* are what's still
+    missing (0 = covered); READY means both are 0, same rule as the Skills
+    tab's green. An unknown daler total counts the daler cost as unmet."""
+    for tree in (vskills or {}).get("trees", []):
+        for sk in tree["skills"]:
+            if sk["name"].lower() != name:
+                continue
+            out = {"pool": tree["pool"], "saga": sk["saga"],
+                   "daler": sk["daler"], "need_saga": 0, "need_daler": 0,
+                   "maxed": sk["saga"] is None}
+            if out["maxed"]:
+                return out
+            pts = pool_points(st, vskills, tree["pool"])
+            out["need_saga"] = max(0, sk["saga"] - pts)
+            if sk["daler"]:
+                try:
+                    have = int(st.get("DALER", vskills.get("daler")))
+                except (TypeError, ValueError):
+                    have = 0
+                out["need_daler"] = max(0, sk["daler"] - have)
+            return out
+    return None
+
+
+def track_line(vskills, st, name):
+    """(text, ok) for one tracked Viking skill: ok is True when READY or
+    maxed, False when short, None when the skill isn't known yet."""
+    t = track_skill(vskills, st, name)
+    if t is None:
+        return f"{name}: ? (send Vskills)", None
+    if t["maxed"]:
+        return f"{name} ({t['pool']}): maxed", True
+    cost = f"{t['saga']:,}" + (f", {t['daler']:,} daler" if t["daler"]
+                               else "")
+    if not t["need_saga"] and not t["need_daler"]:
+        return f"{name} ({t['pool']}): READY ({cost})", True
+    need = []
+    if t["need_saga"]:
+        need.append(f"{t['need_saga']:,} {t['pool']}")
+    if t["need_daler"]:
+        need.append(f"{t['need_daler']:,} daler")
+    return (f"{name} ({t['pool']}): need {' + '.join(need)} ({cost})",
+            False)
 # VREP's numeric rank -> the name `vrep` prints, in the ladder its own
 # legend lists (supporting docs/vrep.txt). Pinned by two rows of that
 # readout against the same capture: Midgard rank 3 = Vinur, Eiriksby
@@ -5338,16 +5401,7 @@ class VikingStatus(tk.Toplevel):
         """Current points for a GXP pool: the live mip_extra value if we have
         it (refreshes every combat round), else the value captured from the
         last `vskills` read."""
-        key = POOL_MIP.get(pool)
-        if key and key in st:
-            try:
-                return int(st[key])
-            except (TypeError, ValueError):
-                pass
-        for tree in (self.vskills or {}).get("trees", []):
-            if tree["pool"] == pool:
-                return tree["points"]
-        return 0
+        return pool_points(st, self.vskills, pool)
 
     def _render_gxp(self, txt, st):
         """The Guild Experience block: Daler total + each GXP pool (live from

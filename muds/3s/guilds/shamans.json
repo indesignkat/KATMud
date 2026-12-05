@@ -1,0 +1,60 @@
+{
+  "_comment": [
+    "Shamans guild layer for 3s (guild joined 2026-12-05; source docs/shaman help.txt). Cascade rule REPLACE (character file wins).",
+    "Pools: Vis (spell pool, 58/58 at glvl 1) and Vis Major (support spells, 29/29). Vis Major = score's Gp2 (CONFIRMED: shscore 29/29 matches score Gp2 29/29). Vis has NO score slot (Gp1 'None', SP 66 differs).",
+    "Vis = GMCP Guild.State gp1 (logs/gmcp_20261205_060404.log) via katmud_lib/shaman.py; no max on the wire, so the bar high-waters it. Vis Major is on no feed (GMCP or per-round text), so it has no bar.",
+    "Status line (shaman.py): Fervor + claw Chain from Guild.State, Ley/Realm discord from Guild.Leyline.",
+    "Default hp bar (the 'hp' command, customisable via 'shsethp'): 'H:351/351 | Vis:58/58  Vis-Major:29/29 | Ley:[...] Realm:[...] | Earth:0 Sky:0 | Soc:[---|---] | Cast:-'.",
+    "Attack: no self-target known; autoattack_command left empty so Hunt parses the room and sends 'kill <keyword>'."
+  ],
+  "login_commands": [],
+  "aliases": {},
+  "triggers": [],
+  "gags": [],
+  "keys": {},
+  "mip": {},
+  "vitals": [
+    {
+      "label": "HP",
+      "cur": "hp",
+      "max": "hpmax",
+      "color": "#2a7d2a",
+      "width": 200,
+      "warn": [
+        [
+          0.25,
+          "#cc3333"
+        ],
+        [
+          0.5,
+          "#cc9933"
+        ]
+      ]
+    },
+    {
+      "label": "SP",
+      "cur": "sp",
+      "max": "spmax",
+      "color": "#3366cc",
+      "width": 200
+    },
+    {
+      "label": "Vis",
+      "cur": "gp1",
+      "max": "gp1max",
+      "color": "#9955cc",
+      "width": 200
+    },
+    {
+      "label": "Enemy",
+      "enemy": true,
+      "color": "#aa3333",
+      "width": 260
+    }
+  ],
+  "mip_required": [],
+  "map_patches": [],
+  "settings": {
+    "autoattack_command": ""
+  }
+}

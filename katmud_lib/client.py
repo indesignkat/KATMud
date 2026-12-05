@@ -33,14 +33,14 @@ from tkinter import simpledialog
 
 from . import (angel, bard, blade, changeling, config, craft, credentials,
                cube,
-               dialogs,
+               dialogs, druid,
                elemental, gentech, juggernaut, killlog, killwin, knight, mage,
                mapdata,
                mapparse,
                mapsql, mobdb, monk,
                necro, paths,
-               picker, profiles, satchel, scrollview, viking, vocab,
-               warder)
+               picker, profiles, satchel, scrollview, shaman, viking,
+               vocab, warder, wilds)
 from .protocol import (MudConnection, highlight_spans, parse_composite,
                        strip_mip_colors, tag_to_style)
 from .widgets import MONO, MapPane, VitalsBar
@@ -456,8 +456,27 @@ class MudClient:
         self._mage_line = ""            # last rendered status line
         self.knight = {}                # merged GMCP + prompt knight
         self._knight_line = ""          # last rendered status line
+        self.druid = {}                 # merged GMCP + gs druid fields
+        self._druid_line = ""           # last rendered status line
         self.warder = {}                # merged GMCP + prompt/gs warder fields
         self._warder_line = ""          # last rendered status line
+        self.shaman = {}                # merged GMCP shaman fields
+        self._shaman_line = ""          # last rendered status line
+        self.shaman_skills = {}         # Track: shskills levels/costs
+        self.shaman_cats = {}           # Track: {category: {gxp, levels}}
+        self._shaman_cat = None         # category header being read
+        # Shaman Wilds dead reckoning (see wilds.py)
+        self._wilds_on = False          # standing in the Shaman Wilds
+        self._wilds_pos = None          # (x, y) on the shmap grid, or None
+        self._wilds_last = None         # the cell before, for the ley check
+        self._wilds_pend = []           # [(dir, sent_at)] awaiting a room line
+        self._wilds_picked = {}         # {(x, y): shgather time}
+        self._wilds_grid_cache = None   # {"seed", "grid"} from disk / shmap
+        self._wilds_shmap = wilds.ShmapReader()
+        self._wilds_route = []          # moves still to make
+        self._wilds_done = None         # callback when the route is walked
+        self._wilds_job = None          # Tk after() id: step timeout / pacing
+        self._wilds_sweep = None        # None = off, else terrain ("" = any)
         self.blade_win = None           # detached Bladesinger Status panel
         self.craft_win = None           # detached Crafting panel (any guild)
         self.craft_state = craft.new_state()    # merged Craft.* + cscore text
@@ -1802,6 +1821,8 @@ class MudClient:
             self._cube_stop(why); acted = True
         if getattr(self, "_chaossea_on", False):
             self._chaossea_stop(why); acted = True
+        if self._wilds_route or self._wilds_sweep is not None:
+            self._wilds_stop("[wilds] " + why + "."); acted = True
         # SF2 gauntlet (katmud_scripts.py): its var holds the args while it
         # runs and "off" once stopped; `sf2 off` is its own stop.
         if str(self.vars.get("sf2", "")).strip().lower() not in (
@@ -1944,10 +1965,14 @@ class MudClient:
             text = self._mage_line
         elif self.guild.lower() == "knights" and self._knight_line:
             text = self._knight_line
+        elif self.guild.lower() == "druids" and self._druid_line:
+            text = self._druid_line
         elif self.guild.lower() == "warders" and self._warder_line:
             text = self._warder_line
         elif self.guild.lower() == "angels" and self._angel_line:
             text = self._angel_line
+        elif self.guild.lower() == "shamans" and self._shaman_line:
+            text = self._shaman_line
         elif self.stat1 or self.stat2:
             text = f"{self.stat1}    {self.stat2}"
         elif self.viking_spells:
@@ -2269,7 +2294,10 @@ class MudClient:
 
     def sql_on_bad(self, data):
         self._sql_bad = data
-        self._viking_biome_on = data.startswith('[50960]')
+        # The Shaman Wilds report ONE room id for 625 cells, like the
+        # viking biome: never chart it (wilds.py tracks position instead).
+        self._viking_biome_on = (data.startswith('[50960]')
+                                 or self._wilds_on)
         if self._sql_charting:
             if not self._viking_biome_on:
                 self.sql_reconcile_chart()
@@ -2493,6 +2521,12 @@ class MudClient:
         is why this no longer bails when `via` isn't already listed (it was
         silently dropping edges into known rooms that lacked a stub)."""
         if from_v is None or not via or from_v == dst:
+            return
+        # Rooms reached only by dying (3s Ethereal Tomb): charting the
+        # death as an exit makes routing walk you into the killer.
+        if dst in (self.setting("death_rooms", []) or []):
+            self._sql_chart_dbg(f"edge {from_v} -{via}-> {dst} DROPPED "
+                                "(death room)")
             return
         if not self.mapdb.has_room(from_v):
             self._sql_chart_dbg(
@@ -2907,7 +2941,7 @@ class MudClient:
         if self._chaossea_on:
             return
         if self._viking_biome_on:
-            self.map.set_graph(None, status="viking biome - following",
+            self.map.set_graph(None, status="guild biome - following",
                                mapping=False)
             return
         v = self._sql_cur_vnum
@@ -7117,7 +7151,12 @@ class MudClient:
             if path:
                 room_exits = self._chaossea_room_exits.get(room)
                 known = self._chaossea_map.get(room, {})
-                if room_exits and any(e not in known for e in room_exits):
+                # 'u' never counts as unexplored: _chaossea_pick_move won't
+                # take it. Started below floor 1, the floor's up-exit room was
+                # never entered via 'd', so its 'u' is never recorded and it
+                # would stay a false frontier the bot keeps walking back to.
+                if room_exits and any(e not in known and e not in ("u", "up")
+                                      for e in room_exits):
                     return path[0]
             for d, nxt in self._chaossea_map.get(room, {}).items():
                 if d in ("u", "up"):
@@ -7138,7 +7177,8 @@ class MudClient:
             if path:
                 room_exits = self._chaossea_room_exits.get(room)
                 known = self._chaossea_map.get(room, {})
-                if room_exits and any(e not in known for e in room_exits):
+                if room_exits and any(e not in known and e not in ("u", "up")
+                                      for e in room_exits):
                     return path
             for d, nxt in self._chaossea_map.get(room, {}).items():
                 if d in ("u", "up"):
@@ -9369,8 +9409,15 @@ class MudClient:
                             upd = knight.parse_line(clean)
                             if upd:
                                 self._knight_update(upd)
+                        elif self.guild.lower() == "druids":
+                            upd = druid.parse_gs(clean)
+                            if upd:
+                                self._druid_update(upd)
                         elif self.guild.lower() == "warders":
                             self.warder_scan_line(clean)
+                        elif self.guild.lower() == "shamans":
+                            self.wilds_scan_line(clean)
+                            self._shaman_skills_line(clean)
                         elif self.guild.lower() == "vikings":
                             self.viking_scan_line(clean)
                             self._vtradeprices_scan_line(clean)
@@ -9878,6 +9925,7 @@ class MudClient:
         self._gmcp_room_player = False
         area = data.get("area")
         self.gmcp_room_area = None if area in (None, "Unknown") else str(area)
+        self._wilds_area(self.gmcp_room_area)
         self.gmcp_exit_dests = {d: v for d, v in exits.items()
                                 if isinstance(v, int) and v}
 
@@ -10176,8 +10224,12 @@ class MudClient:
             self._mage_update(mage.parse_gmcp(data))
         if self.guild.lower() == "knights" and isinstance(data, dict):
             self._knight_update(knight.parse_gmcp(data))
+        if self.guild.lower() == "druids" and isinstance(data, dict):
+            self._druid_update(druid.parse_gmcp(data))
         if self.guild.lower() == "changelings":
             self._changeling_update(changeling.parse_gmcp(data))
+        if self.guild.lower() == "shamans":
+            self._shaman_update(shaman.parse_state(data))
         # Guild.State is also the Viking STFX carrier (fx.stfx), so it goes
         # through the viking path too - which no-ops for every other guild.
         self._viking_gmcp("Guild.State", data)
@@ -10359,6 +10411,365 @@ class MudClient:
         if line != self._knight_line:
             self._knight_line = line
             self.show_status()
+
+    def gmcp_guild_lingers(self, data):
+        """Druid maintained spells: the whole list every round, so it
+        replaces; an empty list clears it."""
+        if self.guild.lower() == "druids":
+            lingers = druid.parse_lingers(data)
+            if lingers is not None:
+                self._druid_update({"lingers": lingers})
+
+    def gmcp_guild_queue(self, data):
+        """Druid cast queue: its length and the queued spell names."""
+        if self.guild.lower() == "druids":
+            upd = druid.parse_queue(data)
+            if upd:
+                self._druid_update(upd)
+
+    def _druid_update(self, upd):
+        """Druid gs / Guild.State fields: Will (gp1; its max only from gs)
+        on the bar, the rest on the status line."""
+        upd = dict(upd)
+        dirty = False
+        # The bar's max is vitals["gp1max"] when set (update_vitals), so the
+        # stated gs max lives there and outranks the seen_max high-water.
+        for key in ("gp1", "gp1max"):
+            if key in upd:
+                v = upd.pop(key)
+                if self.vitals.get(key) != v:
+                    self.vitals[key] = v
+                    dirty = True
+        if dirty:
+            self.update_vitals()
+        self.druid.update(upd)
+        line = druid.status_line(self.druid)
+        if line != self._druid_line:
+            self._druid_line = line
+            self.show_status()
+
+    def gmcp_guild_leyline(self, data):
+        """Shaman ley discord, here and realm-wide (see shaman.py)."""
+        if isinstance(data, dict) and self.guild.lower() == "shamans":
+            self._shaman_update(shaman.parse_leyline(data))
+            self._wilds_check_label(data.get("here_label"))
+
+    def gmcp_guild_skills(self, data):
+        """Shaman category GXP + trained levels for Track (shaman.py)."""
+        if not (isinstance(data, dict) and self.guild.lower() == "shamans"):
+            return
+        upd = shaman.skills_gmcp(data)
+        if any(self.shaman_cats.get(k) != v for k, v in upd.items()):
+            self.shaman_cats.update(upd)
+            if self.tracked:
+                self.update_info()
+
+    def _shaman_skills_line(self, clean):
+        """Read a `shskills` table: levels + next cost per skill, and each
+        category's GXP from its header."""
+        got = shaman.parse_skills_line(clean)
+        if not got:
+            return
+        if got[0] == "cat":
+            self._shaman_cat = got[1]
+            cat = dict(self.shaman_cats.get(got[1]) or {})
+            cat["gxp"] = got[2]
+            self.shaman_cats[got[1]] = cat
+        elif self._shaman_cat:
+            _, name, lvl, _mx, cost, note = got
+            self.shaman_skills[name.lower()] = {
+                "cat": self._shaman_cat, "lvl": lvl, "cost": cost,
+                "note": note}
+            if name.lower() in self.tracked:
+                self.update_info()
+
+    def _shaman_update(self, upd):
+        """Vis (gp1) on the bar, its max high-watered - GMCP sends none;
+        the rest on the status line."""
+        upd = dict(upd)
+        if "gp1" in upd:
+            v = upd.pop("gp1")
+            before = self.vitals_max.get("gp1")
+            self._raise_seen_max({"gp1": v})
+            if (self.vitals.get("gp1") != v
+                    or self.vitals_max.get("gp1") != before):
+                self.vitals["gp1"] = v
+                self.update_vitals()
+        self.shaman.update(upd)
+        line = shaman.status_line(self.shaman)
+        if line != self._shaman_line:
+            self._shaman_line = line
+            self.show_status()
+
+    # ------------------------------------------------ shaman wilds
+    # Dead reckoning on the 25x25 `shmap` grid - the wilds send no map
+    # feed and report one room id for every cell. Facts + evidence in
+    # katmud_lib/wilds.py. One step at a time, each confirmed by its room
+    # line: since 2026-11-28 the mud may drop room output for a burst of
+    # moves in one round, so a sent-all-at-once path could lose count.
+    WILDS_PEND_S = 5.0          # a move with no room line by then is dropped
+    WILDS_STEP_S = 4.0          # walker gives up waiting for a room line
+    WILDS_GATHER_S = 2.0        # pause after shgather before moving on
+    WILDS_COOLDOWN_S = 3 * 3600  # shgather cooldown per cell (help file)
+
+    def _wilds_grid(self):
+        g = self._wilds_grid_cache
+        if g is None:
+            g, _err = paths.load_json(paths.shaman_wilds_file(self.mud),
+                                      default={})
+            self._wilds_grid_cache = g = g or {}
+        return g.get("grid")
+
+    def _wilds_area(self, area):
+        on = (area == wilds.WILDS_AREA and self.guild.lower() == "shamans")
+        if on == self._wilds_on:
+            return
+        self._wilds_on = on
+        self._wilds_pend = []
+        if not on:
+            self._wilds_pos = self._wilds_last = None
+            if self._wilds_route or self._wilds_sweep is not None:
+                self._wilds_stop("[wilds] left the wilds - stopped.")
+
+    def _wilds_on_send(self, cmd):
+        if not self._wilds_on:
+            return
+        d = wilds.move_dir(cmd)
+        if d:
+            self._wilds_pend.append((d, time.time()))
+        elif cmd.strip().lower() == "shgather" and self._wilds_pos:
+            # An empty gather starts the cooldown too (wire-proven).
+            self._wilds_picked[self._wilds_pos] = time.time()
+
+    def _wilds_set_pos(self, pos):
+        self._wilds_last, self._wilds_pos = self._wilds_pos, pos
+
+    def wilds_scan_line(self, clean):
+        got = self._wilds_shmap.feed(clean)
+        if got:
+            self._wilds_fix(*got)
+            return
+        if not self._wilds_on:
+            return
+        now = time.time()
+        self._wilds_pend = [p for p in self._wilds_pend
+                            if now - p[1] < self.WILDS_PEND_S]
+        m = wilds.ROOM_RE.match(clean)
+        if m:
+            d = self._wilds_pend.pop(0)[0] if self._wilds_pend else None
+            grid = self._wilds_grid()
+            if m.group(1) == wilds.HALL_NAME and grid:
+                self._wilds_set_pos(wilds.hall(grid))
+                self._wilds_pend = []
+            elif d and self._wilds_pos:
+                self._wilds_set_pos(wilds.step(self._wilds_pos, d))
+            if d and self._wilds_route and self._wilds_job is not None:
+                self._wilds_route.pop(0)
+                self._wilds_next()
+            return
+        if wilds.REFUSED_RE.match(clean):
+            if self._wilds_pend:
+                self._wilds_pend.pop(0)
+            if self._wilds_route:
+                self._wilds_stop("[wilds] a move was refused - stopped. "
+                                 "Type shmap if the map looks wrong.")
+            return
+        if self._wilds_sweep is not None and wilds.POUCH_FULL_RE.search(clean):
+            self._wilds_stop("[wilds] herb pouch full - sweep stopped.")
+
+    def _wilds_fix(self, rows, you, seed):
+        """A complete shmap went by: refresh the grid, pin the position."""
+        cached = self._wilds_grid_cache if self._wilds_grid() else None
+        new = wilds.merge_shmap(cached, rows, you, seed)
+        if not cached or cached.get("seed") != seed:
+            self._wilds_grid_cache = new
+            paths.save_json(paths.shaman_wilds_file(self.mud), new)
+            self.write_local(f"[wilds] map saved (seed {seed}).", "#8899aa")
+        if you is not None and self._wilds_on:
+            self._wilds_set_pos(you)
+            self._wilds_pend = []
+            self.write_local(f"[wilds] position fixed at {you[0]},{you[1]}.",
+                             "#8899aa")
+
+    def _wilds_check_label(self, label):
+        """Guild.Leyline here_label is the 5x5 block you stand in. A
+        mismatch with BOTH this cell and the last one = lost count."""
+        if not (self._wilds_on and self._wilds_pos and isinstance(label, str)
+                and label.startswith(wilds.WILDS_AREA)):
+            return
+        m = wilds.LABEL_RE.search(label)
+        if not m:
+            return
+        b = (int(m.group(1)), int(m.group(2)))
+        if b in {wilds.block(p) for p in (self._wilds_pos, self._wilds_last)
+                 if p}:
+            return
+        self._wilds_pos = self._wilds_last = None
+        self._wilds_stop(None)
+        self.write_local(f"[wilds] lost track of your position (ley block "
+                         f"{b[0]},{b[1]}) - type shmap to re-fix.", "#cc9933")
+
+    def wilds_go(self, arg):
+        """`Go x,y` / `Go hall` inside the wilds. True if handled."""
+        if not self._wilds_on:
+            return False
+        a = arg.strip().lower()
+        grid = self._wilds_grid()
+        if a == "hall":
+            goal = wilds.hall(grid) if grid else None
+        else:
+            m = self._GO_COORD_RE.match(a)
+            if not m:
+                return False
+            goal = (int(m.group(1)), int(m.group(2)))
+        if not grid or goal is None:
+            self.write_local("[wilds] no map yet - type shmap.", "#cc9933")
+            return True
+        self._wilds_stop(None)
+        self._wilds_walk(goal)
+        return True
+
+    def _wilds_walk(self, goal, on_done=None):
+        grid, pos = self._wilds_grid(), self._wilds_pos
+        if pos is None:
+            self.write_local("[wilds] position unknown - type shmap.",
+                             "#cc9933")
+            return
+        if not wilds.passable(grid, goal):
+            self.write_local(f"[wilds] {goal[0]},{goal[1]} is lake or off "
+                             "the map.", "#cc6666")
+            return
+        moves = wilds.path(grid, pos, goal)
+        if moves is None:
+            self.write_local(f"[wilds] no path to {goal[0]},{goal[1]}.",
+                             "#cc6666")
+            return
+        self._wilds_route, self._wilds_done = moves, on_done
+        if moves and on_done is None:
+            self.write_local(f"[wilds: {len(moves)} steps to "
+                             f"{goal[0]},{goal[1]}]", "#aa88cc")
+        self._wilds_next()
+
+    def _wilds_cancel_job(self):
+        if self._wilds_job is not None:
+            self.root.after_cancel(self._wilds_job)
+            self._wilds_job = None
+
+    def _wilds_next(self):
+        """Send the next step, or finish. Each step waits for its room
+        line (wilds_scan_line calls back here) or times out."""
+        self._wilds_cancel_job()
+        if not self._wilds_route:
+            cb, self._wilds_done = self._wilds_done, None
+            if cb:
+                cb()
+            else:
+                self.write_local("[wilds] arrived.", "#aa88cc")
+            return
+        if self.deadman_tripped or not self.conn:
+            self._wilds_stop("[wilds] stopped (deadman / disconnected).")
+            return
+        if self.in_combat:
+            self._wilds_job = self.root.after(1000, self._wilds_next)
+            return
+        self._wilds_job = self.root.after(int(self.WILDS_STEP_S * 1000),
+                                          self._wilds_step_timeout)
+        self.send_line(self._wilds_route[0])
+
+    def _wilds_step_timeout(self):
+        self._wilds_job = None
+        self._wilds_pos = self._wilds_last = None
+        self._wilds_stop("[wilds] no room line for a step - position "
+                         "unknown, type shmap.")
+
+    def _wilds_stop(self, msg):
+        self._wilds_cancel_job()
+        self._wilds_route, self._wilds_done = [], None
+        self._wilds_sweep = None
+        if msg:
+            self.write_local(msg, "#cc9933")
+
+    def _wilds_sweep_next(self):
+        """Walk to the nearest cell not gathered in the last 3 hours."""
+        self._wilds_job = None
+        if self._wilds_sweep is None:
+            return
+        grid, pos, now = self._wilds_grid(), self._wilds_pos, time.time()
+        if pos is None:
+            self._wilds_stop("[wilds] position unknown - sweep stopped, "
+                             "type shmap.")
+            return
+        t = self._wilds_sweep
+
+        def fresh(cell):
+            ch = wilds.at(grid, cell)
+            return (ch not in ("=", "H") and (not t or ch == t)
+                    and now - self._wilds_picked.get(cell, 0)
+                    >= self.WILDS_COOLDOWN_S)
+        hit = wilds.nearest(grid, pos, fresh)
+        if hit is None:
+            self._wilds_stop("[wilds] nothing left to gather - sweep done.")
+            return
+        cell, moves = hit
+        self._wilds_route, self._wilds_done = moves, self._wilds_sweep_gather
+        self._wilds_next()
+
+    def _wilds_sweep_gather(self):
+        self._wilds_job = None
+        if self._wilds_sweep is None:
+            return
+        if self.in_combat:
+            self._wilds_job = self.root.after(1000, self._wilds_sweep_gather)
+            return
+        self.send_line("shgather")
+        self._wilds_job = self.root.after(int(self.WILDS_GATHER_S * 1000),
+                                          self._wilds_sweep_next)
+
+    def cmd_wilds(self, arg):
+        """`Wilds` status | `Wilds gather [terrain]` | `Wilds stop`."""
+        a = arg.strip().lower().split()
+        if a and a[0] == "stop":
+            self._wilds_stop("[wilds] stopped.")
+            return
+        grid, pos = self._wilds_grid(), self._wilds_pos
+        if a and a[0] == "gather":
+            t = ""
+            if len(a) > 1:
+                t = wilds.terrain_code(a[1])
+                if t is None:
+                    self.write_local("Usage: Wilds gather [forest|hills|"
+                                     "mountains|plain|river]", "#cc6666")
+                    return
+            if not self._wilds_on or not grid or pos is None:
+                self.write_local("[wilds] need to be in the wilds with a "
+                                 "known position (type shmap).", "#cc9933")
+                return
+            self._wilds_stop(None)
+            self._wilds_sweep = t
+            self.write_local("[wilds] gathering %s - Wilds stop to end."
+                             % (wilds.TERRAIN[t] if t else "everywhere"),
+                             "#aa88cc")
+            self._wilds_sweep_next()
+            return
+        if a:
+            self.write_local("Usage: Wilds | Wilds gather [terrain] | "
+                             "Wilds stop   (walk: Go x,y / Go hall)",
+                             "#cc6666")
+            return
+        if not self._wilds_on:
+            self.write_local("[wilds] not in the Shaman Wilds.", "#8899aa")
+        elif pos is None or not grid:
+            self.write_local("[wilds] position unknown - type shmap.",
+                             "#cc9933")
+        else:
+            now = time.time()
+            fresh = sum(1 for t in self._wilds_picked.values()
+                        if now - t < self.WILDS_COOLDOWN_S)
+            ch = wilds.at(grid, pos)
+            self.write_local(f"[wilds] at {pos[0]},{pos[1]} "
+                             f"({wilds.TERRAIN.get(ch, '?')}), "
+                             f"{fresh} cell(s) on gather cooldown.",
+                             "#aa88cc")
 
     def _pct_guild_update(self, upd, state, render, line_attr):
         """A guild whose gp1/gp2 are percentages (bars out of 100) and
@@ -10949,7 +11360,15 @@ class MudClient:
             self._viking_gmcp_keys |= new
             self.write_local("[GMCP now owns viking " + ", ".join(sorted(new))
                              + "]", "#557755")
+        # Track lines read the GXP pools + daler; redraw only on a real
+        # change (the gxp page resends unchanged values).
+        track_keys = ("VIS", "KAP", "SOE", "AUD", "DALER")
+        track_dirty = bool(self.tracked) and any(
+            k in upd and upd[k] != self.viking_state.get(k)
+            for k in track_keys)
         self.viking_state.update(upd)
+        if track_dirty:
+            self.update_info()
         vit = viking.vitals_from_state(upd)
         if vit:
             self.vitals.update(vit)
@@ -12659,10 +13078,14 @@ class MudClient:
         / Guild.State.reagents / Guild.Undead) when it is on, and from the
         typed `powers`/`gs`/`inv` readouts otherwise."""
         blade_guild = self.guild.lower() == "bladesingers"
+        viking_guild = self.guild.lower() == "vikings"
+        shaman_guild = self.guild.lower() == "shamans"
         bits = arg.split()
         if not bits:
             if not self.tracked:
                 eg = ("Track soul aegis" if blade_guild
+                      else "Track odruna" if viking_guild
+                      else "Track visus spiritualis" if shaman_guild
                       else "Track drain 30")
                 self.write_local(f"Tracking nothing. Track <name> [low] "
                                  f"- e.g. {eg}", "#cc9933")
@@ -12672,6 +13095,14 @@ class MudClient:
                 self.write_local(f"  (spendable GXP: "
                                  f"{blade.fmt_gxp(self.blade_available)})")
             for name in sorted(self.tracked):
+                if viking_guild:
+                    self.write_local("  " + viking.track_line(
+                        self.viking_skills, self.viking_state, name)[0])
+                    continue
+                if shaman_guild:
+                    self.write_local("  " + shaman.track_line(
+                        self.shaman_skills, self.shaman_cats, name)[0])
+                    continue
                 if blade_guild:
                     cost = self.blade_skill_costs.get(name)
                     if cost is None and name not in self.blade_skill_costs:
@@ -13194,6 +13625,8 @@ class MudClient:
             "tree(s) - see the Skills tab.", "#66cc66")
         if self.viking_win is not None and self.viking_win.winfo_exists():
             self.viking_win.set_vskills(data)
+        if self.tracked:
+            self.update_info()
 
     # ---- Viking settlement list (see viking.parse_settlements) ----------
     def cmd_vsettlements(self, _arg=""):
@@ -14211,7 +14644,17 @@ class MudClient:
         ("jugger", dict), ("_jugger_line", str),
         ("mage", dict), ("_mage_line", str),
         ("knight", dict), ("_knight_line", str),
+        ("druid", dict), ("_druid_line", str),
         ("warder", dict), ("_warder_line", str),
+        ("shaman", dict), ("_shaman_line", str),
+        ("shaman_skills", dict), ("shaman_cats", dict),
+        ("_shaman_cat", lambda: None),
+        ("_wilds_on", lambda: False), ("_wilds_pos", lambda: None),
+        ("_wilds_last", lambda: None), ("_wilds_pend", list),
+        ("_wilds_picked", dict), ("_wilds_grid_cache", lambda: None),
+        ("_wilds_shmap", wilds.ShmapReader), ("_wilds_route", list),
+        ("_wilds_done", lambda: None), ("_wilds_job", lambda: None),
+        ("_wilds_sweep", lambda: None),
         ("changeling", dict),
         ("highlights", list),
     )
@@ -14507,7 +14950,7 @@ class MudClient:
         "Mapfind", "Mapgo",
         "Vskills", "Missionlist", "VNlist",
         "Chaossea", "Pouchtrim", "Cube", "Satchel",
-        "Herds", "Craft")
+        "Herds", "Craft", "Wilds")
 
     # ------------------------------------------------ smart dictionary
     def _vocab_path(self):
@@ -14837,6 +15280,7 @@ class MudClient:
                 self._glance_due = time.time()
             self._last_move = cmd.strip()
             self.last_sent = time.time()
+            self._wilds_on_send(cmd)
             if manual:
                 self.last_manual = time.time()
             # tt++ map: move the marker now rather than waiting on a room
@@ -16206,6 +16650,18 @@ class MudClient:
         if self.guild.lower() == "bladesingers":
             self._render_blade_tracked()
             return
+        if self.guild.lower() in ("vikings", "shamans"):
+            for name in sorted(self.tracked):
+                if self.guild.lower() == "shamans":
+                    text, ok = shaman.track_line(self.shaman_skills,
+                                                 self.shaman_cats, name)
+                else:
+                    text, ok = viking.track_line(self.viking_skills,
+                                                 self.viking_state, name)
+                self.info.insert("end", f"  {text}\n",
+                                 () if ok is None
+                                 else "necro_ok" if ok else "necro_bad")
+            return
         for name in sorted(self.tracked):
             low = self.tracked[name]
             val = self.necro_counts.get(name)
@@ -17136,6 +17592,8 @@ class MudClient:
         elif name == "go":
             if not arg.strip():
                 self.write_local("Usage: #go <landmark>", "#cc6666")
+            elif self.wilds_go(arg.strip()):
+                pass            # handled by Shaman Wilds coordinate nav
             elif self.viking_go(arg.strip()):
                 pass            # handled by guild-map coordinate nav
             elif self.guild.lower() == "vikings" and                     not viking.map_landmarks(self.viking_state):
@@ -17189,6 +17647,8 @@ class MudClient:
             self.open_craft_status()
         elif name == "vn":
             self.cmd_vn(arg)
+        elif name == "wilds":
+            self.cmd_wilds(arg)
         elif name == "track":
             self.cmd_track(arg)
         elif name == "untrack":
@@ -17634,6 +18094,10 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
       landmarks; #go <name> walks there, or click the Map tab)
   VN <id> <start> <dest>          (Vikings: run a newbie fetch errand -
       accept <id>, walk to <start>, fetch, walk to <dest>, submit)
+  Wilds | Wilds gather [terrain] | Wilds stop
+      (Shamans, in the wilds: where you are; walk to the nearest cell not
+      shgathered in 3h and gather, repeat; Go x,y / Go hall walks. Type
+      shmap if the position is ever unknown)
   Corpse | Corpse [solo] <cmds> | Corpse party <cmds> |
   Corpse on | Corpse off | Corpse [solo|party] clear
       (on-kill loot routine: bare Corpse shows the solo/party commands,
@@ -17679,7 +18143,11 @@ CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
       reagent count in the info pane; dim-red when below <low>. Counts
       refresh from 'powers' / 'gs' readouts. Bladesinger: Track a skill
       (e.g. Track soul aegis) to see GXP still needed to raise it;
-      costs refresh from the 'skills' readout, spendable GXP live.)
+      costs refresh from the 'skills' readout, spendable GXP live.
+      Viking: Track a skill (e.g. Track odruna) to see the pool GXP and
+      daler still needed; costs refresh from Vskills, pools live.
+      Shaman: Track a skill (e.g. Track visus spiritualis) to see the
+      category GXP still needed; costs refresh from shskills, GXP live.)
   #dmg [reset] | #var [name = value]
   #tellsound <path.wav|beep|off> | #trigsound /pattern/ = <snd>
   #histmin <n> | #separator <char>

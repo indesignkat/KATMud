@@ -1,0 +1,30 @@
+{
+ "seed": 20260827,
+ "grid": [
+  ".........................",
+  ".........................",
+  ".........................",
+  ".........................",
+  "...................^^^...",
+  "..................^^^^^^.",
+  "...............f...^^^^..",
+  "f...h....h....fff...h....",
+  "h...hh...hhh.hfff...hh...",
+  "h.hhhhh.hhhh.hhff.ffffh.h",
+  "^h~~~~hhhh^hhhhffffffffhh",
+  "hhhhh~hhhh^hhhhhffffffhhh",
+  "hhhhh~hhhh^hHhhhhfffffhhh",
+  "hhhhh~hhhh^^hhhhhhffffhh^",
+  "hhhhf~hhhh^^^hhhhhhffhhh^",
+  "hhhhf~hhhh^^^^^^hhhhfhh^^",
+  "hhhhhfhhh~hhhhhhhhhfffhhh",
+  "hhhhhfhhh~hhhhhhhhfffffff",
+  "hhhhhhhhh~fhhhhhhhfffffff",
+  "hhhhhhhff~ffhhhhhfffffff=",
+  "hhhhhhhff~fffhhhhffff====",
+  "hhhhhffff~fffhhhhfff=====",
+  "hhhhfffff~~~~~~^hfff=====",
+  "hhhffffff==ffhh^hfff====f",
+  "hhffffff===fffh^hff====ff"
+ ]
+}

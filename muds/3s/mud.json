@@ -126,7 +126,8 @@
     "dealt the killing blow to (.+?)\\.\\s*$"
   ],
   "settings": {
-    "map_backend": "sqlite"
+    "map_backend": "sqlite",
+    "death_rooms": [2666]
   },
   "keys": {
     "KP_0": "d",

@@ -117,6 +117,11 @@ def viking_map_file(mud):
     return os.path.join(mud_dir(mud), f"vikingmap-{safe_name(mud)}.json")
 
 
+def shaman_wilds_file(mud):
+    """Cached Shaman Wilds terrain grid (from `shmap`), keyed by its seed."""
+    return os.path.join(mud_dir(mud), f"shamanwilds-{safe_name(mud)}.json")
+
+
 def webstate_file(profile_id):
     return os.path.join(WEBSTATE_DIR, f"{safe_name(profile_id)}.json")
 
