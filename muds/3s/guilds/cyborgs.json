@@ -1,7 +1,7 @@
 {
   "_comment": [
     "Cyborgs guild layer for 3s. Like Necromancers, this guild has NO private MIP tag - vitals ride the mud-wide FFF composite feed (A=hp C=sp E=gp1 G=gp2). Maxes self-calibrate from peak observed value. Cascade rule REPLACE (character file wins).",
-    "Pool labels: HP/SP verified from score; Power, GP2 still GUESSED (value didn't echo to a named gscore line) - rename live. ",
+    "Power (gp1) and Heat % (gp2) are fed by katmud_lib/cyborg.py from the prompt (PWR:/HT:) and GMCP Guild.State; the SI glvl progress is the status line under the bars (2026-12-12).",
     "Attack: requires an explicit target ('kill <mob>'); plain 'kill' won't work. autoattack_command left empty so Hunt parses the room and sends 'kill <keyword>'.",
     "Cyborgs DO NOT use SP (no SP bar): score 'Sps' reads garbage/overmax and the FFF feed never sends the C slot. (Overmax HP/SP generally is normal here - breaking a bound item at the gypsy dumps a chunk that can exceed max.)"
   ],
@@ -37,7 +37,7 @@
       "width": 200
     },
     {
-      "label": "GP2",
+      "label": "Heat",
       "cur": "gp2",
       "max": "gp2max",
       "color": "#cc8833",

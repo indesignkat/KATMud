@@ -105,6 +105,7 @@
   "gags": [],
   "mip": {},
   "settings": {
+    "merc_names": [],
     "numpad_only_when_empty": false,
     "walk_ms": 0,
     "deadman_minutes": 15,
@@ -113,6 +114,12 @@
     "command_separator": ";",
     "auto_mapping": true,
     "ntfy_topic": null,
-    "web_dashboard": false
+    "web_dashboard": false,
+    "_post_kill_resume_note": "Default for every guild: after a kill, Bot/Hunt/Fence/Run hold until hp and sp are within post_kill_resume_vitals_margin points of max, or post_kill_resume_timeout (code default 90s). A guild file overrides with its own pool list; set it to [] to opt out.",
+    "post_kill_resume_vitals": [
+      "hp",
+      "sp"
+    ],
+    "post_kill_resume_vitals_margin": 20
   }
 }

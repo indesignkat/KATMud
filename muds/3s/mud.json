@@ -123,7 +123,7 @@
   ],
   "gags": [],
   "kill_patterns": [
-    "dealt the killing blow to (.+?)\\.\\s*$"
+    "(\\S+) dealt the killing blow to (.+?)\\.\\s*$"
   ],
   "settings": {
     "map_backend": "sqlite",
@@ -133,5 +133,14 @@
     "KP_0": "d",
     "KP_Decimal": "u",
     "KP_Divide": "lineofsight"
+  },
+  "_guild_halls_note": "Toguild walks here: guild (lowercase, as in guilds/<name>.json) -> hall vnum.",
+  "guild_halls": {
+    "sii": 2454, "druids": 8567, "knights": 931, "cyborgs": 964,
+    "fremen": 3830, "gentech": 48668, "changelings": 60496,
+    "vikings": 50943, "witches": 746, "warders": 4573,
+    "elementals": 360, "angels": 891, "jedi": 2410, "monks": 10446,
+    "necromancers": 56708, "bards": 2472, "bladesingers": 27707,
+    "juggernauts": 1875, "mages": 47471, "priests": 8853, "shamans": 60589
   }
 }

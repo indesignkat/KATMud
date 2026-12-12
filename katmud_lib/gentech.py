@@ -33,6 +33,13 @@ from . import blade
 _PU_RE = re.compile(r"\bPU:\s*(\d+)/(\d+)\((\d+)\)")
 _CPC_RE = re.compile(r"\bCPC:\s*(\d+)/")
 _EFF_RE = re.compile(r"\b(GenEff|TechEff):\s*(\d+)")
+# hpbar line 2 (logs/gmcp_20261212_003002.log session):
+#   Bias: [ 188% | 2% ] TS: 2/2 (93%) C: 0/18 Lgxp: 0
+# Bias = offense | defense, TS = timeslides left/max (reset %), C = coffin
+# (a mud thing, not shown), Lgxp = gxp gained last round. Text-only.
+_BIAS_RE = re.compile(r"\bBias:\s*\[\s*(\d+)%\s*\|\s*(\d+)%\s*\]")
+_TS_RE = re.compile(r"\bTS:\s*(\d+)/(\d+)\s*\((\d+)%\)")
+_LGXP_RE = re.compile(r"\bLgxp:\s*(-?\d+)")
 CPC_MAX = 10000
 
 # GMCP field -> state key. The timers are WIRE-CONFIRMED in the capture.
@@ -58,16 +65,26 @@ def parse_hpbar(line):
     c = _CPC_RE.search(line)
     if c:
         out["cpc"] = int(c.group(1))
-    for label, val in _EFF_RE.findall(line):
-        out["geneff" if label == "GenEff" else "techeff"] = int(val)
+    out.update(parse_hpbar_eff(line))
     return out
 
 
 def parse_hpbar_eff(line):
-    """GenEff/TechEff from a later hpbar line (the custom bar wraps them
-    onto line 2, which has no PU: anchor)."""
-    return {("geneff" if label == "GenEff" else "techeff"): int(val)
-            for label, val in _EFF_RE.findall(line or "")}
+    """GenEff/TechEff, Bias, TS and Lgxp from any hpbar line - a custom
+    bar wraps some of them onto line 2, which has no PU: anchor."""
+    line = line or ""
+    out = {("geneff" if label == "GenEff" else "techeff"): int(val)
+           for label, val in _EFF_RE.findall(line)}
+    m = _BIAS_RE.search(line)
+    if m:
+        out["bias_off"], out["bias_def"] = int(m.group(1)), int(m.group(2))
+    m = _TS_RE.search(line)
+    if m:
+        out["ts"], out["ts_max"], out["ts_pct"] = map(int, m.groups())
+    m = _LGXP_RE.search(line)
+    if m:
+        out["lgxp"] = int(m.group(1))
+    return out
 
 
 def _dur(secs):
@@ -97,4 +114,28 @@ def status_line(st):
         parts.append(f"Gen {st['geneff']}%")
     if "techeff" in st:
         parts.append(f"Tech {st['techeff']}%")
+    return "  ".join(parts)
+
+
+def status_bar_line(st):
+    """The line under the bars, in this order: CPC, Bias,
+    Stabilize, Tactical Enhancement, timeslides, efficiencies, last gxp.
+    Anything never received is left out."""
+    parts = []
+    if "cpc" in st:
+        parts.append(f"CPC {st['cpc']}/{CPC_MAX}")
+    if "bias_off" in st:
+        parts.append(f"Bias {st['bias_off']}%|{st['bias_def']}%")
+    if "stabilize_secs" in st:
+        parts.append(f"Stab {_dur(st['stabilize_secs'])}")
+    if "tactical_secs" in st:
+        parts.append(f"Tact {_dur(st['tactical_secs'])}")
+    if "ts" in st:
+        parts.append(f"TS {st['ts']}/{st['ts_max']} ({st['ts_pct']}%)")
+    if "geneff" in st:
+        parts.append(f"Gen {st['geneff']}%")
+    if "techeff" in st:
+        parts.append(f"Tech {st['techeff']}%")
+    if "lgxp" in st:
+        parts.append(f"Lgxp {st['lgxp']:,}")
     return "  ".join(parts)

@@ -2,10 +2,11 @@
 
 Source: logs/gmcp_20261205_060404.log + a 2026-12-05 session log (glvl 1).
 
-  * GMCP Guild.State   gp1 (= Vis, the working pool), fervor, claw_depth -
-                       a DELTA feed, a field only arrives when it changes.
-                       No Vis max on the wire; the bar high-waters it.
-                       Vis Maior (score's Gp2) is not on GMCP at all.
+  * GMCP Guild.State   gp1 (= Vis, the working pool), gp1_max, gp2 (= Vis
+                       Maior), gp2_max, fervor, claw_depth - a DELTA feed:
+                       the first frame after subscribing is `full` with
+                       every key (3s admins' Lera plugin), after that a
+                       field only arrives when it changes.
   * GMCP Guild.Leyline here_discord (help: $LEY$, discord on the ley line
                        you stand on) and realms[].d ($REALMLEY$, discord
                        across your realm). Every packet carries realms and
@@ -23,9 +24,11 @@ import re
 
 
 def parse_state(data):
-    """Guild.State -> {gp1?, fervor?, chain?}; only what this packet has."""
+    """Guild.State -> {gp1?, gp1max?, gp2?, gp2max?, fervor?, chain?};
+    only what this packet has."""
     out = {}
-    for src, dst in (("gp1", "gp1"), ("fervor", "fervor"),
+    for src, dst in (("gp1", "gp1"), ("gp1_max", "gp1max"), ("gp2", "gp2"),
+                     ("gp2_max", "gp2max"), ("fervor", "fervor"),
                      ("claw_depth", "chain")):
         v = data.get(src)
         if isinstance(v, int) and not isinstance(v, bool):

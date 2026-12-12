@@ -1,7 +1,7 @@
 {
   "_comment": [
     "Fremen guild layer for 3s. Like Necromancers, this guild has NO private MIP tag - vitals ride the mud-wide FFF composite feed (A=hp C=sp E=gp1 G=gp2). Maxes self-calibrate from peak observed value. Cascade rule REPLACE (character file wins).",
-    "Pool labels: HP/SP verified from score; GP2 still GUESSED (value didn't echo to a named gscore line) - rename live. "
+    "Water (gp1, max from the prompt W:) and cycling water (gp2, scaled against the water max, number shown) are fed by katmud_lib/fremen.py from the prompt and GMCP Guild.State; limberness + last-round GXP are the status line under the bars (2026-12-12)."
   ],
   "login_commands": [],
   "aliases": {},
@@ -42,11 +42,12 @@
       "width": 200
     },
     {
-      "label": "GP2",
+      "label": "Cycling",
       "cur": "gp2",
-      "max": "gp2max",
+      "max": "gp1max",
       "color": "#cc8833",
-      "width": 200
+      "width": 200,
+      "hide_max": true
     },
     {
       "label": "Enemy",

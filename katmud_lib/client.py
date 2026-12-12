@@ -33,11 +33,11 @@ from tkinter import simpledialog
 
 from . import (angel, bard, blade, changeling, config, craft, credentials,
                cube,
-               dialogs, druid,
-               elemental, gentech, juggernaut, killlog, killwin, knight, mage,
+               cyborg, dialogs, druid,
+               elemental, fremen, gentech, juggernaut, killlog, killwin, knight, mage,
                mapdata,
                mapparse,
-               mapsql, mobdb, monk,
+               mapsql, mapsync, mapsyncwin, mobdb, monk,
                necro, paths,
                picker, profiles, satchel, scrollview, shaman, viking,
                vocab, warder, wilds)
@@ -165,7 +165,7 @@ MISSION_FULFILL_RE = re.compile(r"^\s*vmission\s+fulfill\s+(\d+)",
                                 re.IGNORECASE)
 NEWBIE_ACCEPT_RE = re.compile(
     r"^\s*vmission\s+newbie\s+accept\s+(\d+)", re.IGNORECASE)
-DEFAULT_KILL_PATTERNS = [r"dealt the killing blow to (.+?)\.\s*$"]
+DEFAULT_KILL_PATTERNS = [r"(\S+) dealt the killing blow to (.+?)\.\s*$"]
 _DIR_OPPOSITE = {
     "n": "s", "s": "n", "e": "w", "w": "e", "u": "d", "d": "u",
     "ne": "sw", "sw": "ne", "nw": "se", "se": "nw",
@@ -448,6 +448,11 @@ class MudClient:
         self._angel_line = ""           # last rendered status line
         self.gentech = {}               # merged GMCP + hpbar status fields
         self._gentech_line = ""         # last rendered status line
+        self._gentech_bar = ""          # last rendered under-the-bars line
+        self.cyborg = {}                # merged GMCP + prompt cyborg fields
+        self._cyborg_line = ""          # last rendered status line
+        self.fremen = {}                # merged GMCP + prompt fremen fields
+        self._fremen_line = ""          # last rendered status line
         self.monk = {}                  # merged GMCP + prompt/gs monk fields
         self._monk_line = ""            # last rendered status line
         self.jugger = {}                # merged GMCP + prompt juggernaut
@@ -1019,6 +1024,9 @@ class MudClient:
         # (no gate hold, no auto-pause) - for mapping past aggro trash.
         self.chart_ignore_combat = bool(self.setting("chart_ignore_combat",
                                                      False))
+        # `Toggle rest`: the post-kill vitals hold (rest until full). Text
+        # holds like bladesinger revalrie are not affected.
+        self.rest_on = bool(self.setting("rest", True))
         # Hunt-only "area cleared" safety net: after this many consecutive
         # rooms with no combat, walk back to the start room (re-pathfinding
         # via _bot_home_step, same as the deadman return) and stop. 0 = off.
@@ -1973,6 +1981,12 @@ class MudClient:
             text = self._angel_line
         elif self.guild.lower() == "shamans" and self._shaman_line:
             text = self._shaman_line
+        elif self.guild.lower() == "cyborgs" and self._cyborg_line:
+            text = self._cyborg_line
+        elif self.guild.lower() == "fremen" and self._fremen_line:
+            text = self._fremen_line
+        elif self.guild.lower() == "gentech" and self._gentech_bar:
+            text = self._gentech_bar
         elif self.stat1 or self.stat2:
             text = f"{self.stat1}    {self.stat2}"
         elif self.viking_spells:
@@ -2105,6 +2119,7 @@ class MudClient:
         # (GMCP or hpbar), then GMCP only - an empty dict restarts that.
         self.gentech = {}
         self._gentech_line = ""
+        self._gentech_bar = ""
         # Supersession is per-CONNECTION. It is established by a package's
         # first packet, so it must not survive into a connection that may
         # never negotiate GMCP at all - a reconnect where the mud does not
@@ -2784,6 +2799,16 @@ class MudClient:
                 self.sql_finish_room(area="", coder="")
             return True
         if RATING_LINE_RE.match(clean):
+            # Guild halls send NO AREA NAME and put the guild in the bracket
+            # ('Caution is Advised [Elemental]', logs 2026-08-29; Witches,
+            # Warders, ...). Only real overlands say [Mud], so
+            # any other bracket names the area - handled like AREA NAME.
+            tag = re.search(r"\[([^\]]+)\]\s*$", clean)
+            tag = tag.group(1).strip() if tag else ""
+            if tag and tag.lower() != "mud":
+                self._sql_rating_pending = False
+                self.sql_finish_room(tag, "")
+                return True
             # AREA RATING with no AREA NAME first = overland, area unknown. The
             # overland marker is 'AREA RATING -> Caution is Advised [Mud]' - note
             # it so Explore can tell a real overland border from a capture miss.
@@ -3310,6 +3335,8 @@ class MudClient:
                              self._toggle_chart_ignore_combat),
             "gmcp": ("GMCP feed (reconnect to apply)", self.gmcp_on,
                      self._toggle_gmcp),
+            "rest": ("rest until full after a kill", self.rest_on,
+                     self._toggle_rest),
         }
         if self.guild.lower() == "necromancers":
             reg["necroguard"] = ("auto con/protection/veil",
@@ -3384,6 +3411,14 @@ class MudClient:
             f"[ignorecombat {'on' if self.chart_ignore_combat else 'off'}] "
             f"Charting/Explore {'walk on through' if self.chart_ignore_combat else 'stop for'}"
             " fights.", "#44aaff")
+
+    def _toggle_rest(self):
+        self.rest_on = not self.rest_on
+        self.set_setting("rest", self.rest_on)
+        self.write_local(
+            f"[rest {'on' if self.rest_on else 'off'}] Bots "
+            f"{'wait for full vitals' if self.rest_on else 'go straight on'}"
+            " after a kill.", "#44aaff")
 
     def _toggle_necroguard(self):
         self.necro_guard = not self.necro_guard
@@ -5486,6 +5521,8 @@ class MudClient:
         Neither setting -> no-op."""
         txt = (self.setting("post_kill_resume_text", "") or "").strip()
         vitals = self.setting("post_kill_resume_vitals", None) or []
+        if not getattr(self, "rest_on", True):     # `Toggle rest` off
+            vitals = []
         if not txt and not vitals:
             return
         # Ascended (3k): guild powers are off, so revalrie can't be cast and
@@ -6485,6 +6522,82 @@ class MudClient:
         self._chaossea_exits_retry = 0
         self._chaossea_skip_ddds = 0
         self._chaossea_room_entered_at = time.time()
+        self._chaossea_cask_room = False
+        self._chaossea_fin = None
+        self._chaossea_fin_at = 0.0
+        self._chaossea_fin_seq = 0
+        self._chaossea_cask_opened = False
+
+    # The cask/portal room ends the sea (fight mode; the 3s admins' Lera
+    # autostepper, areas/chaossea.lua): its boss carries the "mutant" alias
+    # too, so `kill mutant` takes it. Then `open cask` - coins go straight
+    # to you, gear falls to the floor (logs/galdr-20261206.log:34078-34100)
+    # - `get all`, re-read the floor with Room.Refresh, and only then
+    # `enter portal`. Any doubt stops BEFORE the portal: loot is never
+    # walked away from.
+    CHAOSSEA_CASK = "cask of chaotic energy"
+    CHAOSSEA_PORTAL = "glowing portal"
+    CHAOSSEA_FIN_WAIT_S = 5.0
+
+    def _chaossea_fin_scan_line(self, clean):
+        if clean.strip().startswith("You open the cask!"):
+            self._chaossea_cask_opened = True
+
+    def _chaossea_finish(self):
+        items = getattr(self, "_gmcp_room_items", set())
+        now = time.time()
+        if self._chaossea_fin is None:
+            self.write_local("[chaossea] cask room cleared - opening the "
+                             "cask.", "#66cc66")
+            self._chaossea_fin = "opening"
+            self._chaossea_fin_at = now
+            self._chaossea_cask_opened = False
+            if any(self.CHAOSSEA_CASK in i and "(looted)" in i
+                   for i in items):
+                self._chaossea_cask_opened = True   # already open: still pick up
+            else:
+                self.send_line("open cask")
+            self._chaossea_reschedule(1.5)      # let the gear lines land
+            return
+        if self._chaossea_fin == "opening":
+            if not self._chaossea_cask_opened:
+                if now - self._chaossea_fin_at < self.CHAOSSEA_FIN_WAIT_S:
+                    self._chaossea_reschedule(0.3); return
+                self._chaossea_stop("the cask didn't open - stopping before "
+                                    "the portal"); return
+            self.send_line("get all")
+            self._chaossea_fin = "checking"
+            self._chaossea_fin_at = now
+            self._chaossea_fin_seq = getattr(self, "_gmcp_contents_seq", 0)
+            self.conn.send_gmcp(
+                'Room.Refresh { "packages": [ "Room.Contents" ] }')
+            self._chaossea_reschedule(0.3)
+            return
+        # checking
+        if getattr(self, "_gmcp_contents_seq", 0) == self._chaossea_fin_seq:
+            if now - self._chaossea_fin_at < self.CHAOSSEA_FIN_WAIT_S:
+                self._chaossea_reschedule(0.3); return
+            self._chaossea_stop(
+                "couldn't re-check the floor (no Room.Refresh answer) - "
+                "stopping before the portal; pick up any gear and 'enter "
+                "portal' yourself"); return
+        if getattr(self, "_gmcp_room_partial", False) is True:
+            self._chaossea_stop(
+                "the floor list came back cut short - stopping before the "
+                "portal; pick up any gear and 'enter portal' yourself")
+            return
+        # Anything get all left (too heavy, ...) - not just names the cask
+        # announced, so a naming mismatch can't hide loot. A Blood Eagle
+        # rite's scene is scenery.
+        left = sorted(i for i in items if self.CHAOSSEA_CASK not in i
+                      and self.CHAOSSEA_PORTAL not in i and "corpse" not in i
+                      and "ritual scene" not in i)
+        if left:
+            self._chaossea_stop("gear still on the floor: " + ", ".join(left)
+                                + " - stopping before the portal"); return
+        self.send_line("enter portal")
+        self._chaossea_stop("sea done - looted the cask and entered the "
+                            "portal")
 
     def _chaossea_start(self, fight_mode=False):
         self._chaossea_on = True
@@ -6496,8 +6609,9 @@ class MudClient:
         if fight_mode:
             self.write_local(
                 "[chaossea] fight mode - kills every mutant it meets, "
-                "ignores drops, dives any 'down' exit on sight. Chaossea "
-                "off to stop. (Needs autocombat ON.)", "#66cc66")
+                "ignores drops, dives any 'down' exit on sight; at the end "
+                "kills the boss, loots the cask and enters the portal. "
+                "Chaossea off to stop. (Needs autocombat ON.)", "#66cc66")
         else:
             self.write_local(
                 "[chaossea] hunting for a chaotic charm + cube of raw chaos "
@@ -6762,7 +6876,15 @@ class MudClient:
 
     def _chaossea_scan_markers(self, spans, clean):
         if "a glowing portal (swirling chaotically)" in clean.lower():
+            if self._chaossea_fight_mode:
+                # The sea's end: fight its boss here, then loot and leave
+                # (_chaossea_finish). Never walk on from this room.
+                self._chaossea_cask_room = True
+                return
             self._chaossea_stop("reached the boss/treasure room (glowing portal) - stopping")
+            return
+        if clean.lower().startswith("a cask of chaotic energy"):
+            self._chaossea_cask_room = True
             return
         # A wanted item lying on the floor ("A chaotic charm.", or with a
         # stack count "A cube of raw chaos {112}.") - a mutant killed in an
@@ -6946,6 +7068,8 @@ class MudClient:
                 self._chaossea_reschedule(0.3); return
             self._chaossea_post_kill_wait = False
             self._chaossea_after_kill(); return
+        if self._chaossea_fin in ("opening", "checking"):
+            self._chaossea_finish(); return
         if self._chaossea_pending_loot is not None:
             # sent a kill, not yet in combat - same engage-grace/whiff-cap
             # pattern _bot_assess uses (3s lags a beat before the first hit
@@ -6956,6 +7080,11 @@ class MudClient:
             self._chaossea_engage_whiffs += 1
             cap = int(self.setting("hunt_max_whiffs", 5))
             if self._chaossea_engage_whiffs >= cap:
+                if self._chaossea_fight_mode and self._chaossea_cask_room is True:
+                    # never open the cask over a living boss
+                    self._chaossea_stop(
+                        f"couldn't engage the boss after {cap} tries - "
+                        "stopping before the cask"); return
                 self._chaossea_pending_loot = None
                 self._chaossea_engage_whiffs = 0
                 self._chaossea_next_examine(); return
@@ -7073,6 +7202,8 @@ class MudClient:
             else:
                 self._chaossea_reschedule(0.3); return
         # room fully checked (or empty) and nothing to fight here - move on
+        if self._chaossea_fight_mode and self._chaossea_cask_room is True:
+            self._chaossea_finish(); return     # the sea's end: loot, leave
         self._chaossea_room_done = False
         self._chaossea_rooms_checked.add(self._chaossea_cur)
         path = self._chaossea_try_fast_backtrack()
@@ -8881,7 +9012,7 @@ class MudClient:
                    and (r["from_vnum"], r["direction"]) not in self._explore_tried
                    and (r["from_vnum"], r["direction"]) not in self._explore_fence)
 
-    def _explore_start(self, fence=None):
+    def _explore_start(self, fence=None, _deadline=None):
         if self.map_backend != "sqlite" or self.mapdb is None:
             self.write_local("[explore] needs the sqlite map backend.",
                              "#cc6666")
@@ -8892,7 +9023,25 @@ class MudClient:
                              "Explore.", "#cc6666")
             return
         area_id = self._bot_area_of(v)
+        if area_id is None and not self.mapdb.has_room(v):
+            # Not on the map yet. Charting charts (and rates) the room you
+            # stand in, so turn it on and retry until the room lands.
+            now = time.time()
+            if _deadline is None:
+                self._explore_pre_chart = not self._sql_charting
+                if self._explore_pre_chart:
+                    self.sql_set_chart_mode(True)
+                self.write_local("[explore] charting this room first...",
+                                 "#66cc66")
+                _deadline = now + RATING_TIMEOUT + 1
+            if now < _deadline:
+                self.root.after(500, lambda: self._explore_start(fence,
+                                                                 _deadline))
+                return
+        we_charted = _deadline is not None and self._explore_pre_chart
         if area_id is None:
+            if we_charted:
+                self.sql_set_chart_mode(False)
             self.write_local("[explore] this room has no charted area - can't "
                              "scope. Chart it first (on the overland: "
                              "Mapoverland <name>).", "#cc6666")
@@ -8917,8 +9066,8 @@ class MudClient:
         self._explore_simple = False
         self._explore_start_n = self._explore_stub_count()
         # auto-enter charting (the only mode that writes the map)
-        self._explore_entered_chart = not self._sql_charting
-        if self._explore_entered_chart:
+        self._explore_entered_chart = we_charted or not self._sql_charting
+        if not self._sql_charting:
             self.sql_set_chart_mode(True)
         self.write_local(
             f"[explore] auto-charting '{self._explore_area_name}' - "
@@ -9395,6 +9544,18 @@ class MudClient:
                             self.angel_scan_line(clean)
                         elif self.guild.lower() == "gentech":
                             self.gentech_scan_line(clean)
+                        elif self.guild.lower() == "cyborgs":
+                            upd = cyborg.parse_prompt(clean)
+                            if upd:
+                                self._pool_guild_update(
+                                    upd, self.cyborg, cyborg.status_line,
+                                    "_cyborg_line")
+                        elif self.guild.lower() == "fremen":
+                            upd = fremen.parse_prompt(clean)
+                            if upd:
+                                self._pool_guild_update(
+                                    upd, self.fremen, fremen.status_line,
+                                    "_fremen_line")
                         elif self.guild.lower() == "monks":
                             self.monk_scan_line(clean)
                         elif self.guild.lower() == "juggernauts":
@@ -9456,6 +9617,8 @@ class MudClient:
                             self._chaossea_scan_markers(spans, clean)
                         if self._chaossea_on and self._chaossea_examine_pending:
                             self._chaossea_examine_scan_line(clean)
+                        if self._chaossea_on and self._chaossea_fin == "opening":
+                            self._chaossea_fin_scan_line(clean)
                         if self._run_precheck:
                             self._run_precheck_scan_line(clean)
                         elif self._run_on:
@@ -10050,8 +10213,17 @@ class MudClient:
         self._gmcp_room_monsters = {}
         self._gmcp_room_mob_names = {}
         self._gmcp_room_player = False
+        # counts every Contents frame, so a Room.Refresh answer is visible
+        self._gmcp_contents_seq = getattr(self, "_gmcp_contents_seq", 0) + 1
+        self._gmcp_room_partial = False
         if not isinstance(data, dict):
             return
+        # The server marks a list it cut short, and pages a long one
+        # (the 3s admins' Lera roominfo.lua).
+        trunc, pages = data.get("truncated"), data.get("pages")
+        self._gmcp_room_partial = bool(
+            (isinstance(trunc, int) and trunc != 0)
+            or (isinstance(pages, int) and pages > 1))
         # Separate from the dicts on purpose: once every mob in the room is
         # dead, gmcp_room_death drains _gmcp_room_mob_names to empty - which
         # is otherwise indistinguishable from "this mud sends no
@@ -10216,6 +10388,12 @@ class MudClient:
             self.update_info()
         if self.guild.lower() == "gentech":
             self._gentech_gmcp(data)
+        if self.guild.lower() == "cyborgs":
+            self._pool_guild_update(cyborg.parse_gmcp(data), self.cyborg,
+                                    cyborg.status_line, "_cyborg_line")
+        if self.guild.lower() == "fremen":
+            self._pool_guild_update(fremen.parse_gmcp(data), self.fremen,
+                                    fremen.status_line, "_fremen_line")
         if self.guild.lower() == "monks":
             self._monk_gmcp(data)
         if self.guild.lower() == "juggernauts" and isinstance(data, dict):
@@ -10304,6 +10482,10 @@ class MudClient:
         if line != self._gentech_line:
             self._gentech_line = line
             self.update_info()
+        bar = gentech.status_bar_line(self.gentech)
+        if bar != self._gentech_bar:
+            self._gentech_bar = bar
+            self.show_status()
 
     def _monk_gmcp(self, data):
         """Monk Guild.State / Guild.Info. Chi and Peace currents are GMCP's
@@ -10484,9 +10666,29 @@ class MudClient:
                 self.update_info()
 
     def _shaman_update(self, upd):
-        """Vis (gp1) on the bar, its max high-watered - GMCP sends none;
-        the rest on the status line."""
+        """Vis (gp1) and Vis Maior (gp2) on the bar; the rest on the status
+        line. Their maxes come stated on the first (`full`) Guild.State,
+        else gp1's is high-watered."""
         upd = dict(upd)
+        changed = False
+        for f in ("gp1", "gp2"):
+            top = upd.pop(f + "max", None)
+            if top is not None:
+                self._gmcp_max_keys.add(f)      # stated: no high-water guess
+                if self.vitals_max.get(f) != top:
+                    self.vitals_max[f] = top
+                    self._maxes_dirty = True
+                    changed = True
+                if self.vitals.get(f + "max") != top:
+                    self.vitals[f + "max"] = top
+                    changed = True
+        if "gp2" in upd:
+            v = upd.pop("gp2")
+            if self.vitals.get("gp2") != v:
+                self.vitals["gp2"] = v
+                changed = True
+        if changed:
+            self.update_vitals()
         if "gp1" in upd:
             v = upd.pop("gp1")
             before = self.vitals_max.get("gp1")
@@ -10669,9 +10871,6 @@ class MudClient:
         if self.deadman_tripped or not self.conn:
             self._wilds_stop("[wilds] stopped (deadman / disconnected).")
             return
-        if self.in_combat:
-            self._wilds_job = self.root.after(1000, self._wilds_next)
-            return
         self._wilds_job = self.root.after(int(self.WILDS_STEP_S * 1000),
                                           self._wilds_step_timeout)
         self.send_line(self._wilds_route[0])
@@ -10717,9 +10916,6 @@ class MudClient:
     def _wilds_sweep_gather(self):
         self._wilds_job = None
         if self._wilds_sweep is None:
-            return
-        if self.in_combat:
-            self._wilds_job = self.root.after(1000, self._wilds_sweep_gather)
             return
         self.send_line("shgather")
         self._wilds_job = self.root.after(int(self.WILDS_GATHER_S * 1000),
@@ -10770,6 +10966,26 @@ class MudClient:
                              f"({wilds.TERRAIN.get(ch, '?')}), "
                              f"{fresh} cell(s) on gather cooldown.",
                              "#aa88cc")
+
+    def _pool_guild_update(self, upd, state, render, line_attr):
+        """A guild whose gp1/gp2 come with STATED maxima (gp1max/gp2max in
+        self.vitals, which update_vitals prefers over the seen_max
+        high-water), and whose other fields make the status line."""
+        upd = dict(upd)
+        dirty = False
+        for k in ("gp1", "gp1max", "gp2", "gp2max"):
+            if k in upd:
+                v = upd.pop(k)
+                if self.vitals.get(k) != v:
+                    self.vitals[k] = v
+                    dirty = True
+        if dirty:
+            self.update_vitals()
+        state.update(upd)
+        line = render(state)
+        if line != getattr(self, line_attr):
+            setattr(self, line_attr, line)
+            self.show_status()
 
     def _pct_guild_update(self, upd, state, render, line_attr):
         """A guild whose gp1/gp2 are percentages (bars out of 100) and
@@ -13372,10 +13588,15 @@ class MudClient:
 
     def _gentech_seed(self, upd):
         """Text values fill only what GMCP has not supplied this login;
-        once a field is held, GMCP alone moves it."""
+        once a field is held, GMCP alone moves it. Bias, TS and Lgxp exist
+        only on the hpbar, so they always follow it."""
         changed = False
         for k in ("cpc", "geneff", "techeff"):
             if k in upd and k not in self.gentech:
+                self.gentech[k] = upd[k]
+                changed = True
+        for k in ("bias_off", "bias_def", "ts", "ts_max", "ts_pct", "lgxp"):
+            if k in upd and self.gentech.get(k) != upd[k]:
                 self.gentech[k] = upd[k]
                 changed = True
         if changed:
@@ -14638,7 +14859,9 @@ class MudClient:
         ("_cube_goal", lambda: None), ("_cube_why", str),
         ("_cube_find", lambda: None), ("_cube_seen", set),
         ("_overview_good", lambda: None),
-        ("gentech", dict), ("_gentech_line", str),
+        ("gentech", dict), ("_gentech_line", str), ("_gentech_bar", str),
+        ("cyborg", dict), ("_cyborg_line", str),
+        ("fremen", dict), ("_fremen_line", str),
         ("monk", dict), ("_monk_line", str),
         ("angel_soul", lambda: None), ("_angel_line", str),
         ("jugger", dict), ("_jugger_line", str),
@@ -14947,10 +15170,11 @@ class MudClient:
         "Hunt", "Fence", "Scan", "Gswap", "Run",
         "Reagents", "Explore", "Agent",
         "Reminder", "Reminders", "Corpse", "Combat",
-        "Mapfind", "Mapgo",
+        "Mapfind", "Mapgo", "Mapsync",
         "Vskills", "Missionlist", "VNlist",
         "Chaossea", "Pouchtrim", "Cube", "Satchel",
-        "Herds", "Craft", "Wilds")
+        "Herds", "Craft", "Wilds",
+        "Toguild", "toguild")
 
     # ------------------------------------------------ smart dictionary
     def _vocab_path(self):
@@ -15734,7 +15958,8 @@ class MudClient:
                 self.update_info()
                 if self._maxes_dirty:
                     self.persist_seen_max()
-                self._fire_corpse(mob)
+                if self._our_kill(km):
+                    self._fire_corpse(mob)
                 # Damage TAKEN: `(cstats` is cumulative for the boot, so
                 # a snapshot per fight diffs to that fight's incoming
                 # damage. Free to call - an eternal COMMAND, not a power.
@@ -15750,6 +15975,23 @@ class MudClient:
                 break
 
     # ---- corpse (on-kill loot) handling --------------------------------
+    def _our_kill(self, km):
+        """Corpse fires on our own kill, or on 3s our merc's (its GMCP name,
+        else global settings merc_names). A kill pattern with no killer
+        group counts as ours."""
+        if km.re.groups < 2:
+            return True
+        who = km.group(1).lower()
+        if who == str(self.character).lower():
+            return True
+        if self.mud != "3s":
+            return False
+        merc = str((self.merc_state or {}).get("name") or "").lower()
+        if merc and who == merc:
+            return True
+        return who in {str(n).lower()
+                       for n in self.setting("merc_names", []) or []}
+
     def _fire_corpse(self, mob=None):
         """Run the on-kill loot routine: the `party` command when #party is
         on (falling back to `solo` if no party-specific one is set), else
@@ -16006,6 +16248,100 @@ class MudClient:
 
     # ---- Mapfind / Mapgo (tin backend manual re-location) -----------------
     MAPFIND_LIMIT = 25
+
+    def _downloads_dir(self):
+        """The user's real Downloads folder (it can be moved), else ~/Downloads."""
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion"
+                                r"\Explorer\User Shell Folders") as k:
+                v, _ = winreg.QueryValueEx(
+                    k, "{374DE290-123F-4565-9164-39C4925E467B}")
+            p = os.path.expandvars(v)
+            if os.path.isdir(p):
+                return p
+        except (ImportError, OSError):
+            pass
+        return os.path.expanduser("~/Downloads")
+
+    def _mapsync_retire(self, files):
+        """A merged (or nothing-new) phone file becomes *.merged.json."""
+        for p in files:
+            try:
+                os.replace(p, p[:-len(".json")] + ".merged.json")
+            except OSError as e:
+                self.write_local(f"[mapsync] couldn't rename "
+                                 f"{os.path.basename(p)}: {e}", "#cc9933")
+
+    def cmd_mapsync(self, arg):
+        """`Mapsync` - merge what the phone charted (its `Mapsync` file,
+        brought over via Drive into Downloads) into the 3s map, after a
+        review window: changes grouped by area, ticked or not. Nothing is
+        written without Approve; unticked changes are remembered as denied
+        and never proposed again (`Mapsync denied` lists them, `Mapsync
+        undeny` forgets them). `Mapsync <path>` reads one file instead."""
+        if self.mud != "3s" or self.map_backend != "sqlite" or not self.mapdb:
+            self.write_local("[mapsync] 3s with the sqlite map only.",
+                             "#cc9933")
+            return
+        a = arg.strip()
+        dpath = os.path.join(os.path.dirname(self.mapdb.path),
+                             "mapsync-denied.json")
+        if a.lower() == "denied":
+            keys = sorted(mapsync.load_denied(dpath), key=repr)
+            for k in keys:
+                self.write_local(f"  {' '.join(str(x) for x in k)}", "#aaaaaa")
+            self.write_local(f"[mapsync] {len(keys)} denied. "
+                             "`Mapsync undeny` forgets them.", "#cc9933")
+            return
+        if a.lower() == "undeny":
+            n = len(mapsync.load_denied(dpath))
+            mapsync.save_denied(dpath, set())
+            self.write_local(f"[mapsync] forgot {n} denied changes.",
+                             "#66cc66")
+            return
+        folder = self._downloads_dir()
+        files = [a] if a else mapsync.find_files(folder)
+        if not files:
+            self.write_local(f"[mapsync] no katmud-map-3s-*.json in {folder}",
+                             "#cc9933")
+            return
+        docs, good = [], []
+        for p in files:
+            try:
+                docs.append(mapsync.load(p))
+                good.append(p)
+            except ValueError as e:
+                self.write_local(f"[mapsync] {os.path.basename(p)}: {e} - "
+                                 "left in place.", "#cc6666")
+        if not docs:
+            return
+        denied = mapsync.load_denied(dpath)
+        changes = mapsync.propose(self.mapdb.conn, docs, denied)
+        if not changes:
+            self._mapsync_retire(good)
+            self.write_local("[mapsync] nothing new.", "#66cc66")
+            return
+
+        def done(ok, no):
+            try:
+                n = mapsync.apply(self.mapdb.conn, ok)
+            except Exception as e:                   # noqa: BLE001
+                self.write_local(f"[mapsync] failed, nothing written: {e}",
+                                 "#cc6666")
+                return
+            mapsync.save_denied(dpath, denied | {c.key for c in no})
+            self._mapsync_retire(good)
+            self.write_local(
+                f"[mapsync] added {n['rooms']} rooms, {n['exits']} exits, "
+                f"filled {n['stubs']} stubs, {n['conflicts']} conflicts "
+                f"resolved; {len(no)} denied.", "#66cc66")
+            self.sql_set_status()
+
+        mapsyncwin.open_review(self.root, changes, done, font=self.small_font)
+        self.write_local(f"[mapsync] {len(changes)} changes from {len(good)} "
+                         "file(s) - review window open.", "#66cc66")
 
     def cmd_mapfind(self, arg):
         """`Mapfind <text>` - find rooms by name or area.
@@ -17139,6 +17475,8 @@ class MudClient:
             self.cmd_combat(arg)
         elif name == "mapdebug":
             self.cmd_mapdebug(arg)
+        elif name == "mapsync":
+            self.cmd_mapsync(arg)
         elif name == "mapfind":
             self.cmd_mapfind(arg)
         elif name == "mapgo":
@@ -17611,6 +17949,15 @@ class MudClient:
                     "lists what is on the map).", "#cc9933")
             else:
                 self.start_go(arg.strip())
+        elif name == "toguild":
+            # guild_halls lives only in 3s's mud.json (3k has no vnums).
+            hall = (self.cascade.get("guild_halls", {}) or {}).get(
+                self.guild.lower())
+            if hall is None:
+                self.write_local(f"No guild hall known for '{self.guild}' "
+                                 f"on {self.mud}.", "#cc6666")
+            else:
+                self.sql_go(str(hall))
         elif name == "vmarks":
             marks = viking.map_landmarks(self.viking_state)
             for nm, (x, y, label) in sorted(marks.items()):

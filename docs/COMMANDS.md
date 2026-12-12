@@ -127,6 +127,9 @@ the MUD's room packet.
 | `Explore` | Auto-chart the current area's open stubs: probes each unmapped exit through the charting gate, filling the map outward. Only cardinal/ordinal exits are auto-walked; up/down/enter/out etc. are flagged for manual review. Adjudicable mischarts (two exits to one room; two rooms reaching one room the same direction) are auto-re-charted. Unrated rooms are walked to and rated; overland borders rate area-less and are left. Short hops (≤2 rooms) stay gated so a probe never charts from a stale room; only a jump >2 rooms away drops charting for a fast, arrival-verified walk. Walks back to the starting room when done. Auto-enters Chart mode. Pauses in combat, stops on deadman. |
 | `Explore` (while running) | Report stubs left. |
 | `Explore off` | Stop. |
+| `Mapsync` | Merge what the phone charted on 3s. On the phone, `Mapsync` (or ⋮ → Mapsync) shares a `katmud-map-3s-<char>-<time>.json`; save it to Drive and download it here. Desktop `Mapsync` reads every such file in Downloads and opens a review window: changes grouped by area (collapsed; expand for detail), each ticked or not — new rooms, new exits and filled-in stubs start ticked, conflicts with the map start unticked. **Approve ticked** writes only those; unticked ones are remembered as denied and never offered again. Cancel writes nothing. Merged files are renamed `*.merged.json`. Houses are never charted on the phone. |
+| `Mapsync <file>` | Review one file instead of Downloads. |
+| `Mapsync denied` / `Mapsync undeny` | List / forget the denied changes. |
 | `Mapcheck` | Read-only audit of the current area: mischarts (reverse contradictions, same-direction collisions, dupe-target exits), unrated in-area rooms, and non-cardinal stubs. Changes nothing. |
 | `Mapwipe` | Preview a wipe of the current area. |
 | `Mapwipe confirm` | **Delete** all rooms and exits of the current area for a clean re-chart. The area name is kept; inbound doors become stubs. Stop `Explore` first. |
@@ -242,6 +245,14 @@ Any layer can add more.
 | `VNlist clear` | Wipe the Newbie Errands section from the info pane without re-reading the board. |
 | `Herds` | Read `vlivestock market` at all 13 lineages in turn and buy the full quantity of every row with a `{tag}` (Purebred, Bountiful, Prolific, Hardy, ...), any species or breed. No room checks: the game refuses a buy when a pen is full. |
 | `#vperf` | Toggle the Viking BBE perf trace — packet rate, merge vs. render cost, per-tab render breakdown; reports every 5s. |
+
+## Shaman (3s)
+
+| Command | What it does |
+|---|---|
+| `Wilds` | In the shaman wilds: report your current position. Type `shmap` if the position is ever unknown. |
+| `Wilds gather [terrain]` | Walk to the nearest cell not `shgather`ed in the last 3 hours (the per-cell cooldown), gather there, and repeat. An optional terrain limits it to that biome. |
+| `Wilds stop` | Stop gathering. `#stop` / `Esc` also work. |
 
 ## Mob database
 

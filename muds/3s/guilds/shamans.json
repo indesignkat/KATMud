@@ -32,13 +32,6 @@
       ]
     },
     {
-      "label": "SP",
-      "cur": "sp",
-      "max": "spmax",
-      "color": "#3366cc",
-      "width": 200
-    },
-    {
       "label": "Vis",
       "cur": "gp1",
       "max": "gp1max",
@@ -55,6 +48,13 @@
   "mip_required": [],
   "map_patches": [],
   "settings": {
-    "autoattack_command": ""
+    "autoattack_command": "",
+    "_post_kill_resume_note": "After a kill every bot engine (Bot/Hunt/Fence/Run) holds until HP and Vis (gp1) are within post_kill_resume_vitals_margin points of max, or the timeout.",
+    "post_kill_resume_vitals": [
+      "hp",
+      "gp1"
+    ],
+    "post_kill_resume_vitals_margin": 10,
+    "post_kill_resume_timeout": 120
   }
 }
