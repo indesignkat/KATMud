@@ -3,23 +3,23 @@
 vscan1 (a VAF power; Din bought it on 3s) prints a boxed report per mob:
 
     [[                                                             ]]
-    [[              A Giant Glazed Chocolate Cake Donut            ]]
-    [[   Race: Donut                                               ]]
-    [[   Class: 3,861,480                                          ]]
+    [[              <Mob name>                                     ]]
+    [[   Race: <race>                                              ]]
+    [[   Class: <n>                                                ]]
     [[   Offensive                                                 ]]
-    [[   Edged:           [0]         Blunt:           [763]       ]]
+    [[   Edged:           [n]         Blunt:           [n]         ]]
     ... offensive resists ...
-    [[   Attack pattern: 4                                         ]]
-    [[   Penetration: 0%                                           ]]
+    [[   Attack pattern: <n>                                       ]]
+    [[   Penetration: <n>%                                         ]]
     [[   This enemy does NOT have custom attacks.                  ]]
     [[   Specials                                                  ]]
-    [[   Chance:  40%                                              ]]   (may be absent)
-    [[   Damage types: Mind                                        ]]
-    [[   WC:           750                                         ]]
+    [[   Chance:  <n>%                                             ]]   (may be absent)
+    [[   Damage types: <types>                                     ]]
+    [[   WC:           <n>                                         ]]
     [[   Defensive                                                 ]]
-    [[   Edged:           [527]       Blunt:           [527]       ]]
+    [[   Edged:           [n]         Blunt:           [n]         ]]
     ... defensive resists ...
-    [[   Lives: 1/1                                                ]]
+    [[   Lives: <n>/<n>                                            ]]
     [[   Dodge / Defense / Regeneration ...                        ]]
     [[   Miscellaneous                                             ]]
     [[   Hunts / Aggressive / Switches / Moves / Peaceable: Yes/No ]]
