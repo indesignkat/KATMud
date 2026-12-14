@@ -2,14 +2,19 @@
   "_comment": [
     "Shamans guild layer for 3s (guild joined 2026-12-05; source docs/shaman help.txt). Cascade rule REPLACE (character file wins).",
     "Pools: Vis (spell pool, 58/58 at glvl 1) and Vis Major (support spells, 29/29). Vis Major = score's Gp2 (CONFIRMED: shscore 29/29 matches score Gp2 29/29). Vis has NO score slot (Gp1 'None', SP 66 differs).",
-    "Vis = GMCP Guild.State gp1 (logs/gmcp_20261205_060404.log) via katmud_lib/shaman.py; no max on the wire, so the bar high-waters it. Vis Major is on no feed (GMCP or per-round text), so it has no bar.",
+    "Vis = GMCP Guild.State gp1 (logs/gmcp_20261205_060404.log) via katmud_lib/shaman.py; no max on the wire, so the bar high-waters it. Vis Major (gp2) and both real maxes come from the shsethp bar printed after every combat round (shaman.parse_bar reads 'Vis:/Vis-Major:' or 'V[..] VM[..]'); out of combat they hold their last value.",
     "Status line (shaman.py): Fervor + claw Chain from Guild.State, Ley/Realm discord from Guild.Leyline.",
     "Default hp bar (the 'hp' command, customisable via 'shsethp'): 'H:351/351 | Vis:58/58  Vis-Major:29/29 | Ley:[...] Realm:[...] | Earth:0 Sky:0 | Soc:[---|---] | Cast:-'.",
     "Attack: no self-target known; autoattack_command left empty so Hunt parses the room and sends 'kill <keyword>'."
   ],
   "login_commands": [],
   "aliases": {},
-  "triggers": [],
+  "triggers": [
+    {
+      "pattern": "You view along your line of sight...",
+      "command": "hiberno"
+    }
+  ],
   "gags": [],
   "keys": {},
   "mip": {},
@@ -39,6 +44,13 @@
       "width": 200
     },
     {
+      "label": "VisM",
+      "cur": "gp2",
+      "max": "gp2max",
+      "color": "#cc77aa",
+      "width": 200
+    },
+    {
       "label": "Enemy",
       "enemy": true,
       "color": "#aa3333",
@@ -49,10 +61,11 @@
   "map_patches": [],
   "settings": {
     "autoattack_command": "",
-    "_post_kill_resume_note": "After a kill every bot engine (Bot/Hunt/Fence/Run) holds until HP and Vis (gp1) are within post_kill_resume_vitals_margin points of max, or the timeout.",
+    "_post_kill_resume_note": "After a kill every bot engine (Bot/Hunt/Fence/Run) holds until HP, Vis (gp1) and Vis Maior (gp2) are within post_kill_resume_vitals_margin points of max, or the timeout.",
     "post_kill_resume_vitals": [
       "hp",
-      "gp1"
+      "gp1",
+      "gp2"
     ],
     "post_kill_resume_vitals_margin": 10,
     "post_kill_resume_timeout": 120

@@ -95,6 +95,12 @@
   "mip_required": [],
   "map_patches": [],
   "settings": {
-    "autoattack_command": ""
+    "autoattack_command": "",
+    "_post_kill_resume_note": "After a kill every bot engine (Bot/Hunt/Fence/Run) holds until Consistency (gp2) is back to 100, or the timeout. Margin 0 = exactly 100 (it is an integer percentage). Diffuse caps consistency at 50, so while diffused this always runs to the timeout.",
+    "post_kill_resume_vitals": [
+      "gp2"
+    ],
+    "post_kill_resume_vitals_margin": 0,
+    "post_kill_resume_timeout": 120
   }
 }

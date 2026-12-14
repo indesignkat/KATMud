@@ -1,9 +1,9 @@
 """katmud_lib.angel - 3s Angel text decoders.
 
-Angels have no GMCP source for Essence or Possession Health (the angel
-Guild.State/Info packets carry only spec, cons_cooldown, transfigurations
-and gxp), so after MIP's FFF feed went away mud-side on 2026-09-15 the
-default hpbar prompt is the only place either pool appears:
+GMCP Guild.Info sends the CURRENT Essence (`essence`) and Possession
+Health (`body_hp`) in and out of combat (since 2026-12-14), but neither
+maximum. The default hpbar prompt, printed each combat round, is the
+only source of the maxima:
 
     H: 1491/1514[-23]|2232/2255[-23] E: 701/710[-9](36) G: 30%
 

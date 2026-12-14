@@ -114,6 +114,11 @@
     {
       "pattern": "flames SCORCH the hell out of you! You have to retreat against",
       "command": "vortex"
+    },
+    {
+      "pattern": "The battle is over\\. You are led back to the gate\\.",
+      "command": "Bot off",
+      "_note": "Warfields: the field is cleared and you are moved to the Hall of Gates. Stops Bot/Hunt there so it doesn't roam the hall and beyond."
     }
   ],
   "setup_commands": [

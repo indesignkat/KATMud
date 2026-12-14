@@ -115,6 +115,20 @@ def nearest(grid, start, ok):
     return None
 
 
+def find_hit(items, want):
+    """First mob or item name in a Room.Contents item list containing
+    `want` (case-insensitive), or None. Players never match."""
+    want = (want or "").lower()
+    if not want or not isinstance(items, list):
+        return None
+    for it in items:
+        if isinstance(it, dict) and it.get("type") in ("monster", "item"):
+            name = str(it.get("name") or "").strip()
+            if want in name.lower():
+                return name
+    return None
+
+
 class ShmapReader:
     """Feed it text lines; it returns (grid, you, seed) once a complete
     `shmap` (25 grid rows, then the 'Seed N.' line) has gone past. `you` is

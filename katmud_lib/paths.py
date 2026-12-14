@@ -154,8 +154,11 @@ def claim_webcmd(profile_id):
 
 def session_log_file(character):
     import time
+    # Date and time, so each #log run gets its own file and a reader
+    # only has to open that run, not the whole day's log.
     return os.path.join(
-        LOGS_DIR, f"{safe_name(character)}-{time.strftime('%Y%m%d')}.log")
+        LOGS_DIR,
+        f"{safe_name(character)}-{time.strftime('%Y%m%d-%H%M%S')}.log")
 
 
 def list_muds():

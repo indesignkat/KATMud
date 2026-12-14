@@ -41,8 +41,8 @@ from . import (angel, bard, blade, changeling, config, craft, credentials,
                necro, paths,
                picker, profiles, satchel, scrollview, shaman, viking,
                vocab, warder, wilds)
-from .protocol import (MudConnection, highlight_spans, parse_composite,
-                       strip_mip_colors, tag_to_style)
+from .protocol import (ANSI_COLORS, MudConnection, highlight_spans,
+                       parse_composite, strip_mip_colors, tag_to_style)
 from .widgets import MONO, MapPane, VitalsBar
 
 # ------------------------------------------------------- live code reload
@@ -161,6 +161,10 @@ POWER_DUR_RE = re.compile(r"^([\d.]+)([DhmsS])$")
 
 DAMAGE_RE = re.compile(
     r"^You hit (.+?) (\d+) times? for ([\d,]+) damage\.")
+# Any guild's hpbar: 'H[909/909]', 'HP:5684/5684', 'H:1861/2224 |',
+# 'HP [4326/4326]', 'H: 1514/1514[0]'. Prints once a combat round. The
+# merc's '[Eris] HP[...]' starts with '[' and is not matched.
+HPBAR_RE = re.compile(r"^HP?\s*[:\[]\s*\d+")
 MISSION_FULFILL_RE = re.compile(r"^\s*vmission\s+fulfill\s+(\d+)",
                                 re.IGNORECASE)
 NEWBIE_ACCEPT_RE = re.compile(
@@ -340,6 +344,7 @@ class MudClient:
         self.in_combat = False
         self._last_damage_t = 0.0       # heartbeat for _combat_stale_check
         self._dmg_line_seen = False     # has the paid `numbers` perk
+        self._gmcp_rounds = False       # Char.Combat sent rounds: it owns them
         self._merc_line_held = ""       # a wrapped merc status line's head
         self._glance_due = None         # when a glance went out (see
                                         # _glance_scan_line)
@@ -445,6 +450,10 @@ class MudClient:
         self.angel_transfigs = None     # shown transfigs (GMCP), None=unseen
         self.angel_gxp = None           # % to next station, 2dp (GMCP)
         self.angel_soul = None          # Soul Charge %, caps at 100 (GMCP)
+        self.angel_consecrating = False  # GMCP Guild.State specroom != "None"
+        self._consec_sent = False       # auto `consecrate` sent this dip
+        self._cease_sent = False        # `cease` sent, awaiting specroom None
+        self._cease_sent_at = 0.0
         self._angel_line = ""           # last rendered status line
         self.gentech = {}               # merged GMCP + hpbar status fields
         self._gentech_line = ""         # last rendered status line
@@ -482,6 +491,16 @@ class MudClient:
         self._wilds_done = None         # callback when the route is walked
         self._wilds_job = None          # Tk after() id: step timeout / pacing
         self._wilds_sweep = None        # None = off, else terrain ("" = any)
+        self._wilds_find = None         # `Find <text>` while it runs
+        self._wilds_find_last = None    # text for `Find resume`
+        self._wilds_find_seen = set()   # cells searched this Find
+        self._find_map = None           # `Find <text>` off the wilds
+        self._find_map_area = None      # the area it stays in
+        self._find_map_seen = set()     # vnums searched this Find
+        self._find_map_blocked = set()  # (vnum, dir) moves that went nowhere
+        self._find_map_from = None      # (vnum, sent_at) while a step is out
+        self._find_map_edge = None      # (vnum, dir) of that step
+        self._find_map_job = None
         self.blade_win = None           # detached Bladesinger Status panel
         self.craft_win = None           # detached Crafting panel (any guild)
         self.craft_state = craft.new_state()    # merged Craft.* + cscore text
@@ -740,6 +759,7 @@ class MudClient:
         self._bot_no_combat_rooms = 0   # Hunt-only: consecutive rooms entered
                                         # with no fight; resets on any combat
         self._hunt_filter = None        # optional mob-name filter (Hunt n zombie)
+        self._bot_battle = False        # `Battle <target>`: only target-named mobs count
         self._hunt_watch = None         # optional 2nd keyword (Hunt zombie boss):
                                         # seeing THIS mob stops the hunt + alerts
         self._hunt_attacked = False     # swung at this room's mob, waiting for
@@ -1043,6 +1063,11 @@ class MudClient:
         # slow-but-authoritative BAD packet, so the player can never
         # outrun the charting.
         self._sql_cur_vnum = None       # current room (DDD-confirmed)
+        self._sql_virtual = set()       # one-number virtual zones: never chart
+        self._field = None              # battlefield map (see _field_room)
+        self._field_last = None         # (num, name, exits) of the last room
+        self._field_pend = []           # (dir, sent_at) steps awaiting a room
+        self._wf_chat = None            # [Warfields] message still wrapping
         # 6-digit room ids: high part keyed by low-5, seeded from the db at
         # open so truncated DDD ids resolve to the full id immediately.
         self._sql_vnum_hi = {}
@@ -1608,6 +1633,8 @@ class MudClient:
         self.update_vitals()
 
     def update_vitals(self):
+        if self.guild.lower() == "angels":
+            self._angel_consecrate_tick()
         v = self.vitals
         for spec, bar in self.bars:
             if spec.get("enemy"):
@@ -1831,6 +1858,8 @@ class MudClient:
             self._chaossea_stop(why); acted = True
         if self._wilds_route or self._wilds_sweep is not None:
             self._wilds_stop("[wilds] " + why + "."); acted = True
+        if self._find_map:
+            self._find_map_stop("[find] " + why + "."); acted = True
         # SF2 gauntlet (katmud_scripts.py): its var holds the args while it
         # runs and "off" once stopped; `sf2 off` is its own stop.
         if str(self.vars.get("sf2", "")).strip().lower() not in (
@@ -1848,6 +1877,15 @@ class MudClient:
         return acted
 
     def handle_escape(self, _event=None):
+        # Esc writes a HOLD marker into an open session log so a Claude-driven
+        # test walk (which reads the log before every command) stops. Flushed
+        # so it reaches disk now. No log open -> nothing extra happens.
+        if self.log_file:
+            try:
+                self.log_file.write("HOLD\n")
+                self.log_file.flush()
+            except (OSError, ValueError):
+                pass
         if self.frozen:
             self.unfreeze_output()
             return "break"
@@ -2259,6 +2297,19 @@ class MudClient:
         else:
             self.write_local(f"[map] no map file: {mpath}", "#cc9933")
 
+    def _wizmap(self):
+        """The wizard mapper (katmud_lib/wizmap.py) for a wizard-guild
+        character on the sqlite map, or None. Imported lazily: the module
+        is local-only, and the client runs the same without it."""
+        if (self.guild or "").lower() != "wizard" \
+                or self.map_backend != "sqlite" or self.mapdb is None:
+            return None
+        try:
+            from . import wizmap
+        except ImportError:
+            return None
+        return wizmap
+
     # ============================================= sqlite backend (4)
     # Auto-charting for 3s. On every room change the MUD sends a BAD
     # (room) and DDD (exits) MIP packet; both carry the room vnum, our
@@ -2441,6 +2492,25 @@ class MudClient:
         self._last_move = None
         self.update_info()
 
+    def _sql_check_virtual(self, obs, frm, via):
+        """A move that lands on the SAME room number under a DIFFERENT room
+        name is a virtual zone - every room of it reports one number
+        (Warfields battlefields: 62440 for all of Fort Wagner). Charting it
+        makes one junk room, so take it off the map and skip it from now on.
+        A maze room whose exit loops back to itself keeps its name, so it is
+        not caught by this."""
+        if obs.vnum in self._sql_virtual or not via or frm != obs.vnum:
+            return
+        row = self.mapdb.get_room(obs.vnum)
+        if row is None or not row["short_desc"] or not obs.short_desc \
+                or row["short_desc"] == obs.short_desc:
+            return
+        self._sql_virtual.add(obs.vnum)
+        self.mapdb.delete_room(obs.vnum)
+        self.write_local(
+            f"[map] room {obs.vnum} is a virtual zone (one number, many "
+            "rooms) - taken off the map, not charted.", "#cc9933")
+
     def _sql_chart_arrival(self, obs):
         """A gated command produced a room (BAD = movement confirmed).
         Chart the room and the edge that led here from _sql_chart_from,
@@ -2475,7 +2545,9 @@ class MudClient:
             f"arrival {obs.vnum} via '{via}' from {frm} "
             f"({'known' if self.mapdb.has_room(obs.vnum) else 'NEW'})")
 
-        if frm == obs.vnum:                 # didn't actually move (refresh)
+        if obs.vnum in self._sql_virtual or frm == obs.vnum:
+            # didn't actually move (refresh), or a virtual room: never chart
+            self._sql_check_virtual(obs, frm, via)
             self.sql_set_status()
             self._sql_gate_release()
             return
@@ -2744,6 +2816,9 @@ class MudClient:
         it (the 'charting doesn't take until I move 2-3x' bug). The timer
         force-finishes the pending room (area unknown) so the gate always
         advances on its own."""
+        wiz = self._wizmap()
+        if wiz is not None and wiz.rate(self) is True:
+            return                      # wizard area: area comes from path
         self._rating_sent_at = time.time()
         self._sql_rating_pending = True
         self._sql_rating_active = True
@@ -2963,8 +3038,8 @@ class MudClient:
         without this guard it stomped _chaossea_render_map's draw on the
         very next packet, every time (confirmed live: the pane never
         showed the path at all)."""
-        if self._chaossea_on:
-            return
+        if self._chaossea_on or self._field is not None:
+            return                      # its own map owns the pane
         if self._viking_biome_on:
             self.map.set_graph(None, status="guild biome - following",
                                mapping=False)
@@ -3328,9 +3403,9 @@ class MudClient:
                          self.sql_chart_toggle),
             "mapdetail": ("room info in pane", self.show_mapdetail,
                           self._toggle_mapdetail),
-            "flat": ("Hunt skips up/down exits", self.hunt_flat,
+            "flat": ("Hunt/Find skip up/down exits", self.hunt_flat,
                      self._toggle_hunt_flat),
-            "ignorecombat": ("charting/Explore walk on through fights",
+            "ignorecombat": ("charting/Explore/Find walk on through fights",
                              self.chart_ignore_combat,
                              self._toggle_chart_ignore_combat),
             "gmcp": ("GMCP feed (reconnect to apply)", self.gmcp_on,
@@ -3400,8 +3475,8 @@ class MudClient:
         self.hunt_flat = not self.hunt_flat
         self.set_setting("hunt_flat", self.hunt_flat)
         self.write_local(
-            f"[flat {'on' if self.hunt_flat else 'off'}] Hunt "
-            f"{'skips' if self.hunt_flat else 'allows'} up/down exits.",
+            f"[flat {'on' if self.hunt_flat else 'off'}] Hunt/Find "
+            f"{'skip' if self.hunt_flat else 'allow'} up/down exits.",
             "#44aaff")
 
     def _toggle_chart_ignore_combat(self):
@@ -4593,6 +4668,38 @@ class MudClient:
     def cmd_hunt(self, arg):
         self._bot_command(arg, "hunt")
 
+    def cmd_battle(self, arg):
+        """`Battle <target>` | `Battle off`: Hunt a Warfields battle without
+        the map (every field room shares one number), attacking ONLY mobs
+        whose name has the word <target> - your own side's soldiers come
+        through as mobs too. `Bot off` on the battle-over line stops it."""
+        a = arg.strip().lower()
+        if a in ("off", "stop", "halt"):
+            self._bot_command(a, "hunt")
+            return
+        if not a or " " in a:
+            self.write_local("Usage: Battle <target> (one word from the enemy's "
+                             "names, e.g. Battle confederate) | Battle off",
+                             "#cc6666")
+            return
+        if self._bot_on:
+            self._bot_command(a, "hunt")        # says what is already running
+            return
+        self._bot_start("hunt", mapless=True, hunt_filter=a)
+        self._bot_battle = True
+        self.write_local(f"[battle] only mobs named '{a}' count - the rest "
+                         "are walked past.", "#66cc66")
+
+    def _bot_wants(self, name):
+        """A mob the bot should engage: hostile, and under `Battle` its name
+        must have the target word."""
+        if not self._bot_name_hostile(name):
+            return False
+        if not self._bot_battle:
+            return True
+        words = {re.sub(r"[^a-z0-9']", "", t) for t in name.lower().split()}
+        return self._hunt_filter in words
+
     def cmd_fence(self, arg):
         """`Fence <dir> [target] [watch]` - hunt every direction from THIS
         room except <dir>. Split off from the old `Hunt <dir>` so that Hunt
@@ -5204,6 +5311,7 @@ class MudClient:
         self._hunt_whiffs = 0
         self._hunt_filter = None
         self._hunt_watch = None
+        self._bot_battle = False
         self._bot_fence_vnum = None
         self._bot_fence_dir = None
         if self._bot_job:
@@ -5290,8 +5398,9 @@ class MudClient:
         # roam, untouched. Reuses the deadman walk-home (_bot_home_step,
         # which re-pathfinds via mapdb.find_path every step) rather than
         # recording a reverse trail - that's what made the now-removed Run
-        # engine's version of this fragile.
-        if self._bot_mode == "hunt":
+        # engine's version of this fragile. `Battle` has no cap: the battle
+        # ends itself (the battle-over trigger stops it).
+        if self._bot_mode == "hunt" and not self._bot_battle:
             self._bot_no_combat_rooms += 1
             limit = (self.wander_clear_limit if self._bot_mapless
                      else self.hunt_clear_limit)
@@ -5569,6 +5678,8 @@ class MudClient:
         condition (resume text and/or topped-up vitals). Clears on arrival
         (text: poll_queue via _resume_scan_line; vitals: checked here on every
         poll) or on timeout (here)."""
+        if self.guild.lower() == "angels" and self._angel_cease_hold():
+            return True
         if not self._resume_pending:
             return False
         if self._resume_vitals and self._vitals_topped_up():
@@ -5633,7 +5744,7 @@ class MudClient:
         if not self._bot_first_line_at and clean.strip():
             self._bot_first_line_at = time.time()    # wire RTT marker
         ital, _under = self._line_markers(spans)
-        if ital and self._bot_name_hostile(clean):
+        if ital and self._bot_wants(clean):
             self._bot_room_mob = True
             self._bot_mob_lines.append(clean)
             self._bot_mob_lines = self._bot_mob_lines[-10:]
@@ -5958,8 +6069,13 @@ class MudClient:
         the roam kept coming back and starting the five over again."""
         if not self._bot_on or not self._hunt_attacked:
             return
+        low = clean.lower()
         kw = self._hunt_filter or self._hunt_kw
-        if not kw or f"there is no {kw.lower()}" not in clean.lower():
+        # "There is nothing to attack!" answers a self-targeting autoattack
+        # (angel `kill first`), which has no keyword to whiff (3s,
+        # 2026-12-14: the mob walked out between the look and the swing).
+        if "there is nothing to attack" not in low and (
+                not kw or f"there is no {kw.lower()}" not in low):
             return
         self._bot_room_mob = False
         self._hunt_attacked = False
@@ -7717,6 +7833,12 @@ class MudClient:
                                pc.get("start_idx", 0))
 
     def _run_start_finish(self, name, loop, data, steps, start_idx=0):
+        # `grid`: the bot tracks its own position from the moves it makes,
+        # so `discover` and `legs` work without the map. Kayos is an open
+        # 8x8 the 3kdb map can't hold a fix on, and every bunker and pad
+        # was being recorded against the wrong room or not at all.
+        self._run_grid = bool(data.get("grid"))
+        self._run_grid_xy = self._grid_walk_xy((0, 0), steps[:start_idx])
         # List order is PRIORITY (first wins). Optional per mob:
         #   if      gate on a client var, e.g. "blur_n>=3"
         #   before  commands sent right before the kill, e.g. ["blur"]
@@ -8180,6 +8302,17 @@ class MudClient:
         for d in getattr(self, "_run_discover", None) or ():
             if d["match"] not in low:
                 continue
+            if getattr(self, "_run_grid", False):
+                if getattr(self, "_run_in_leg", False):
+                    continue    # position isn't tracked inside a leg
+                seen = self._run_found.setdefault(d["store"], [])
+                xy = self._run_grid_xy
+                if xy in seen or len(seen) >= int(d.get("max") or 1):
+                    continue
+                seen.append(xy)
+                self.write_local(f"[run] {d['store']} {len(seen)}: "
+                                 f"grid {xy[0]},{xy[1]}", "#88cc88")
+                continue
             if not (self.locator and self.locator.located):
                 self.write_local(
                     f"[run] saw '{d['store']}' but we are not located on "
@@ -8391,11 +8524,18 @@ class MudClient:
         Everything is commands and pathfinding produces commands, so a
         leg needs no engine of its own - it becomes more path. Returns []
         when the target can't be reached, and the caller skips it."""
-        here = self.locator.room_id if (self.locator and
-                                        self.locator.located) else None
-        if here is None or not self.tmap:
-            return []
-        walk = self.tmap.path(here, target) if here != target else []
+        grid = getattr(self, "_run_grid", False)
+        if grid:
+            walk = self._grid_route(self._run_grid_xy, target)
+            # Every leg ends back where it started: the bunker's exit_path
+            # leads out onto its own grid room (the pad leg is the last).
+            self._run_grid_xy = target
+        else:
+            here = self.locator.room_id if (self.locator and
+                                            self.locator.located) else None
+            if here is None or not self.tmap:
+                return []
+            walk = self.tmap.path(here, target) if here != target else []
         if walk is None:
             self.write_local(f"[run] no path to room {target} - skipping "
                              "this leg.", "#cc9933")
@@ -8412,7 +8552,7 @@ class MudClient:
             self._run_leg_travel = len(walk)
         if leg.get("send"):
             steps.append(leg["send"])
-        if leg.get("pin"):
+        if leg.get("pin") and not grid:
             steps.append(f"#mapgo {leg['pin']}")
         path = (leg.get("path_fast") if getattr(self, "_run_fast", False)
                 and leg.get("path_fast") else leg.get("path"))
@@ -8420,9 +8560,30 @@ class MudClient:
         if leg.get("then"):
             steps.append(leg["then"])
         steps.extend(leg.get("exit_path") or [])
-        if leg.get("pin_back"):
+        if leg.get("pin_back") and not grid:
             steps.append(f"#mapgo {target}")
         return steps
+
+    _GRID_DELTA = {"n": (0, 1), "s": (0, -1), "e": (1, 0), "w": (-1, 0),
+                   "ne": (1, 1), "nw": (-1, 1), "se": (1, -1),
+                   "sw": (-1, -1)}
+
+    @classmethod
+    def _grid_walk_xy(cls, xy, steps):
+        """Position after taking `steps` from `xy`; non-moves don't count."""
+        x, y = xy
+        for step in steps:
+            for cmd in str(step).split(";"):
+                dx, dy = cls._GRID_DELTA.get(cmd.strip().lower(), (0, 0))
+                x, y = x + dx, y + dy
+        return (x, y)
+
+    @staticmethod
+    def _grid_route(here, there):
+        """Moves from one grid square to another: east/west, then north/south."""
+        dx, dy = there[0] - here[0], there[1] - here[1]
+        return (["e" if dx > 0 else "w"] * abs(dx)
+                + ["n" if dy > 0 else "s"] * abs(dy))
 
     def _run_tick(self):
         self._run_job = None
@@ -8574,6 +8735,9 @@ class MudClient:
             self._run_reschedule(0.05); return
         step = self._run_path[self._run_idx]
         self._run_idx += 1
+        if getattr(self, "_run_grid", False) \
+                and not getattr(self, "_run_in_leg", False):
+            self._run_grid_xy = self._grid_walk_xy(self._run_grid_xy, [step])
         self._run_lines = []
         self._run_mob_latch = None
         self._run_room_enter_t = time.time()
@@ -9579,6 +9743,12 @@ class MudClient:
                         elif self.guild.lower() == "shamans":
                             self.wilds_scan_line(clean)
                             self._shaman_skills_line(clean)
+                            self._shaman_bar_line(clean)
+                        elif self.guild.lower() == "wizard":
+                            wiz = self._wizmap()
+                            if wiz is not None \
+                                    and self.map_backend == "sqlite":
+                                wiz.on_line(self, clean)
                         elif self.guild.lower() == "vikings":
                             self.viking_scan_line(clean)
                             self._vtradeprices_scan_line(clean)
@@ -9604,6 +9774,8 @@ class MudClient:
                         else:
                             self._mapfind_scan_line(clean)
                         self._merc_scan_line(clean)
+                        self._field_scan_line(clean)
+                        self._warfields_chat_line(clean)
                         if (self._bot_on or self._run_on or self._chaossea_on
                                 or self._cube_on):
                             self._scan_pwho(clean)       # seed party whitelist
@@ -10059,6 +10231,9 @@ class MudClient:
         """
         if not isinstance(data, dict):
             return
+        wiz = self._wizmap()
+        if wiz is not None and wiz.on_room_info(self, data) is True:
+            return                      # num 0: waits for the path line
         num = data.get("num")
         if not isinstance(num, int) or num <= 0:
             # 0 is not a room id. The live map already carries one orphan
@@ -10178,9 +10353,19 @@ class MudClient:
         m = self.GLANCE_TITLE_RE.match(clean)
         if not m:
             return
+        vid = m.group(2)
+        wiz = self._wizmap() if vid == "0" else None
+        if wiz is not None:
+            # In a wizard's own area [0] stands for the made-up id of the
+            # room we're in (katmud_lib/wizmap.py).
+            self._glance_due = None
+            cur = wiz.current_id(self)
+            if not isinstance(cur, int):
+                return
+            vid = str(cur)
         self._glance_due = None
         dirs = [d.strip() for d in m.group(1).split(",") if d.strip()]
-        self.mip_exits("~".join(dirs + [m.group(2)]), None)
+        self.mip_exits("~".join(dirs + [vid]), None)
 
     def gmcp_room_contents(self, data):
         """What is in the room, SPLIT into monsters and items.
@@ -10256,6 +10441,7 @@ class MudClient:
             elif it.get("type") == "player" and \
                     not self._line_is_party(str(it.get("name"))):
                 self._gmcp_room_player = True
+        self._wilds_find_contents(items)
         # THE ROOM HAS LANDED. 3s sends no telnet GA, so `prompt` events
         # (protocol.py:412) never fire and _run_on_prompt never runs - which
         # silently turned run_move_ms from a ceiling into the PACE, 1.3s a
@@ -10277,7 +10463,7 @@ class MudClient:
             # ASSIGN, not add: the previous room's late text can land
             # after the move and set the flag for this one.
             names = [n for n in self._gmcp_room_mob_names.values()
-                     if self._bot_name_hostile(n)]
+                     if self._bot_wants(n)]
             self._bot_room_mob = bool(names)
             self._bot_mob_lines = names
             self._bot_room_displayed("contents")
@@ -10376,6 +10562,15 @@ class MudClient:
             if self.vitals.get("consecration") != spec:
                 self.vitals["consecration"] = spec
                 self.update_vitals()
+        # Angel `specroom` names the consecrated room while the wellspring
+        # is up and reads "None" once it is gone (killtimer-20261002.log,
+        # killtimer-20261214-115801.log).
+        room = data.get("specroom")
+        if self.guild.lower() == "angels" and isinstance(room, str):
+            self.angel_consecrating = room != "None"
+            if not self.angel_consecrating:
+                self._cease_sent = False
+            self._angel_consecrate_tick()
         # Angel `transfigurations` is the whole shown list on every change.
         tf = data.get("transfigurations")
         if self.guild.lower() == "angels" and isinstance(tf, str):
@@ -10665,6 +10860,29 @@ class MudClient:
             if name.lower() in self.tracked:
                 self.update_info()
 
+    def _shaman_bar_line(self, clean):
+        """Vis and Vis Maior (gp2) off the shsethp bar, with their real
+        maxes - GMCP carries no Vis max and no Vis Maior at all."""
+        upd = shaman.parse_bar(clean)
+        if not upd:
+            return
+        changed = False
+        for f in ("gp1", "gp2"):
+            if f not in upd:
+                continue
+            top = upd[f + "max"]
+            if self.vitals_max.get(f) != top:
+                self.vitals_max[f] = top
+                self._maxes_dirty = True
+                changed = True
+            if (self.vitals.get(f) != upd[f]
+                    or self.vitals.get(f + "max") != top):
+                self.vitals[f] = upd[f]
+                self.vitals[f + "max"] = top
+                changed = True
+        if changed:
+            self.update_vitals()
+
     def _shaman_update(self, upd):
         """Vis (gp1) and Vis Maior (gp2) on the bar; the rest on the status
         line. Their maxes come stated on the first (`full`) Guild.State,
@@ -10745,6 +10963,8 @@ class MudClient:
 
     def _wilds_set_pos(self, pos):
         self._wilds_last, self._wilds_pos = self._wilds_pos, pos
+        if self._wilds_find and pos:
+            self._wilds_find_seen.add(pos)
 
     def wilds_scan_line(self, clean):
         got = self._wilds_shmap.feed(clean)
@@ -10885,6 +11105,7 @@ class MudClient:
         self._wilds_cancel_job()
         self._wilds_route, self._wilds_done = [], None
         self._wilds_sweep = None
+        self._wilds_find = None
         if msg:
             self.write_local(msg, "#cc9933")
 
@@ -10921,11 +11142,360 @@ class MudClient:
         self._wilds_job = self.root.after(int(self.WILDS_GATHER_S * 1000),
                                           self._wilds_sweep_next)
 
+    # ---- battlefield map: a one-number zone drawn by counting steps ----
+    # Every room of a Warfields battlefield reports the same number (Fort
+    # Wagner: 62440), so the real map can't hold it. The field is a flat
+    # n/s/e/w grid, so the square you stand on is just the steps taken.
+    # Driven by the room TITLE LINE, not Room.Info: on the field a third of
+    # moves printed the new room with no Room.Info at all (Din's Fort Wagner
+    # log, 457 moves / 362 packets). Refusals are plain text.
+    FIELD_PEND_S = 5.0      # a sent step with no room by then went nowhere
+    FIELD_TITLE_RE = re.compile(
+        r"^(?:> )?(\S.*?)\s\(([^)]*)\)\s\[(\d+)\](?:\s|$)")
+    FIELD_REFUSED_RE = re.compile(
+        r"^(?:> )?(?:You cannot go|.* bars the way) (north|south|east|west)")
+
+    WARFIELDS_CHAT_STARTS = ("[Warfields]:",
+                             "The Order of the Unforgotten remembers",
+                             "The battle is over.")
+
+    def _warfields_chat_line(self, clean):
+        """Copy the Warfields '[Warfields]: ...' battle news, the remembrance
+        award and the battle-over line to the chat monitor. Text only (no GMCP channel), and the mud wraps it, so a
+        message is joined until it ends a sentence (3 lines at most)."""
+        text = clean[2:] if clean.startswith("> ") else clean
+        if self._wf_chat is not None:
+            self._wf_chat.append(text.strip())
+        elif text.startswith(self.WARFIELDS_CHAT_STARTS):
+            self._wf_chat = [text.strip()]
+        else:
+            return
+        line = " ".join(p for p in self._wf_chat if p)
+        if line[-1:] not in ".!?" and len(self._wf_chat) < 3:
+            return
+        self._wf_chat = None
+        if self.chat_is_gagged(line):
+            return
+        self._web_record(self._web_chats, line)
+        self.write_local(self._chat_ts() + line, "#cc99ee", widget=self.chat)
+
+    def _field_on_send(self, cmd):
+        d = wilds.move_dir(cmd)
+        if d:
+            self._field_pend.append((d, time.time()))
+
+    def _field_scan_line(self, clean):
+        m = self.FIELD_REFUSED_RE.match(clean)
+        if m:
+            d = wilds.move_dir(m.group(1))
+            for i, p in enumerate(self._field_pend):
+                if p[0] == d:
+                    del self._field_pend[i]
+                    break
+            return
+        m = self.FIELD_TITLE_RE.match(clean)
+        if m and m.group(3) != "0":
+            # [0] is no room number (a wizard's unreleased area prints it on
+            # every room): one number + changing names must not read as a
+            # battlefield, or it takes over the map pane.
+            dirs = [e.strip() for e in m.group(2).split(",") if e.strip()]
+            self._field_room(int(m.group(3)), m.group(1), dirs)
+
+    def _field_room(self, num, name, dirs):
+        """A room title: start, extend or end the battlefield map. A field
+        is recognised by a step that keeps the room number but changes the
+        room name; a different number means you left it. A title with no
+        step waiting is a look/glance - the square doesn't change."""
+        if self._chaossea_on:
+            return
+        now = time.time()
+        pend = [p for p in self._field_pend
+                if now - p[1] < self.FIELD_PEND_S]
+        last, self._field_last = self._field_last, (num, name, list(dirs))
+        # The step this room answers. A bump into a wall that printed no
+        # refusal still can't be a step the last room had no exit for.
+        d = None
+        while pend:
+            cand = pend.pop(0)[0]
+            if last is None or cand in last[2]:
+                d = cand
+                break
+        self._field_pend = pend
+        f = self._field
+        if f is not None and num != f["vnum"]:
+            self._field = None          # left the field: normal map again
+            return
+        if f is None:
+            if not (last and last[0] == num and last[1] != name and d):
+                return
+            f = self._field = {"vnum": num, "pos": (0, 0),
+                               "rooms": {(0, 0): (last[1], last[2])}}
+        if d:
+            dx, dy = MapPane.DIRS[d]
+            f["pos"] = (f["pos"][0] + dx, f["pos"][1] + dy)
+        f["rooms"][f["pos"]] = (name, list(dirs))
+        self._field_render()
+
+    def _field_render(self):
+        f = self._field
+        cx, cy = f["pos"]
+        payload = {}
+        for (x, y), (name, exits) in f["rooms"].items():
+            stubs = [e for e in exits if e in MapPane.DIRS
+                     and (x + MapPane.DIRS[e][0], y + MapPane.DIRS[e][1])
+                     not in f["rooms"]]
+            payload[(x - cx, y - cy)] = {
+                "rid": name, "exits": exits, "stubs": stubs,
+                "here": (x, y) == f["pos"], "collide": False,
+                "house": False, "new": False}
+        self.map.set_graph(
+            payload, area=self.gmcp_room_area or "", coder="",
+            status=f"battlefield - {len(f['rooms'])} squares (step count)",
+            mapping=False)
+
+    # The mud's own colour names (its `colours` list) -> ANSI code. Their
+    # "hi"/bold forms (e.g. 34;1) are the bright 90s in our palette.
+    HL_COLORS = {
+        "black": 30, "red": 31, "green": 32, "brown": 33, "blue": 34,
+        "magenta": 35, "cyan": 36, "grey": 37,
+        "hiblack": 90, "hired": 91, "higreen": 92, "yellow": 93,
+        "hiblue": 94, "himagenta": 95, "hicyan": 96, "white": 97,
+    }
+
+    def cmd_highlight(self, arg):
+        """`Highlight` lists | `Highlight <text> <color>` colours <text>
+        wherever it appears (the LAST word is the colour: a mud colour name
+        or #rrggbb) | `Highlight <text> off` removes it."""
+        words = arg.split()
+        if not words:
+            items = self.cascade.get("highlights", []) or []
+            if not items:
+                self.write_local("[highlight] none set.", "#cc9933")
+            for h in items:
+                self.write_local(f"  {h.get('pattern')}  {h.get('color')}",
+                                 h.get("color") or "#8899aa")
+            return
+        if len(words) < 2:
+            self.write_local("Usage: Highlight <text> <color> | Highlight "
+                             "<text> off | Highlight (list). Colors: "
+                             + " ".join(self.HL_COLORS) + " or #rrggbb",
+                             "#cc6666")
+            return
+        text, word = " ".join(words[:-1]), words[-1].lower()
+        pattern = re.escape(text)
+        if word == "off":
+            scope = self.cascade.source_of("highlights", pattern)
+            if scope is None:
+                self.write_local(f"[highlight] '{text}' isn't highlighted.",
+                                 "#cc9933")
+                return
+            err = self.cascade.delete_entry(scope, "highlights", pattern)
+            self.load_layers()
+            self.write_local(err or f"[highlight] '{text}' removed.",
+                             "#cc6666" if err else "#8899aa")
+            return
+        if word in self.HL_COLORS:
+            color = ANSI_COLORS[self.HL_COLORS[word]]
+        elif re.fullmatch(r"#[0-9a-f]{6}", word):
+            color = word
+        else:
+            self.write_local(f"[highlight] unknown color '{word}'. Colors: "
+                             + " ".join(self.HL_COLORS) + " or #rrggbb",
+                             "#cc6666")
+            return
+        err = self.cascade.save_entry("character", "highlights", None,
+                                      {"pattern": pattern, "color": color})
+        self.load_layers()
+        self.write_local(err or f"[highlight] '{text}' -> {word}",
+                         "#cc6666" if err else color)
+
+    def cmd_find(self, arg):
+        """`Find <text>` | `Find resume` | `Find off`: walk until a mob or
+        item name contains <text> - the Shaman Wilds cell by cell, anywhere
+        else every charted room of the area you stand in."""
+        a = arg.strip()
+        low = a.lower()
+        if low in ("off", "stop"):
+            self._wilds_stop("[find] stopped." if self._wilds_find else None)
+            self._find_map_stop("[find] stopped." if self._find_map else None)
+            return
+        if not a:
+            self.write_local("Usage: Find <text> | Find resume | Find off",
+                             "#cc6666")
+            return
+        if low == "resume":
+            if not self._wilds_find_last:
+                self.write_local("[find] nothing to resume.", "#cc9933")
+                return
+            want = self._wilds_find_last
+        else:
+            want = low
+        if not self._wilds_on:
+            self._find_map_start(want, low == "resume")
+            return
+        if not self._wilds_grid() \
+                or self._wilds_pos is None:
+            self.write_local("[find] works in the Shaman Wilds with a known "
+                             "position (type shmap).", "#cc9933")
+            return
+        self._wilds_stop(None)
+        if low != "resume":
+            self._wilds_find_seen = set()
+        self._wilds_find = self._wilds_find_last = want
+        self._wilds_find_seen.add(self._wilds_pos)
+        self.write_local(f"[find] searching the wilds for '{want}' - "
+                         "Find off to stop.", "#aa88cc")
+        self._wilds_find_next()
+
+    def _wilds_find_next(self):
+        """Walk to the nearest cell this Find has not searched yet."""
+        self._wilds_job = None
+        if not self._wilds_find:
+            return
+        grid, pos = self._wilds_grid(), self._wilds_pos
+        if pos is None:
+            self._wilds_stop("[find] position unknown - stopped, type shmap.")
+            return
+        hit = wilds.nearest(grid, pos,
+                            lambda cell: cell not in self._wilds_find_seen)
+        if hit is None:
+            self._wilds_stop(f"[find] searched every cell - no more "
+                             f"'{self._wilds_find}'.")
+            return
+        self._wilds_route, self._wilds_done = hit[1], self._wilds_find_next
+        self._wilds_next()
+
+    def _wilds_find_contents(self, items):
+        """Room.Contents arrives on every step: check it for Find."""
+        want = self._wilds_find or self._find_map
+        if want:
+            name = wilds.find_hit(items, want)
+            if name:
+                self._wilds_find_hit(name)
+
+    def _wilds_find_hit(self, name):
+        self._wilds_stop(None)
+        self._find_map_stop(None)
+        self.write_local(f"[find] FOUND: {name}  (Find resume for the next)",
+                         "#ffcc44")
+        play_sound(self.setting("tell_sound", "beep"))
+        self._push_ntfy_tell(f"[{self.character}] find: {name}")
+
+    # ---- Find off the wilds: every charted room of the area you're in ----
+    FIND_STEP_S = 4.0       # a step with no room change by then went nowhere
+    FIND_PACE_S = 0.3       # move, wait this, next move
+
+    def _find_map_start(self, want, resume):
+        if self.map_backend != "sqlite" or self.mapdb is None:
+            self.write_local("[find] needs the sqlite map backend.", "#cc6666")
+            return
+        v = self._sql_cur_vnum
+        area = self._bot_area_of(v)
+        if area is None:
+            self.write_local("[find] location unknown or this room has no "
+                             "charted area - move a room, then Find.",
+                             "#cc9933")
+            return
+        self._find_map_stop(None)
+        if not resume or area != self._find_map_area:
+            self._find_map_seen, self._find_map_blocked = set(), set()
+        self._find_map_area = area
+        self._find_map = self._wilds_find_last = want
+        self._find_map_seen.add(v)
+        flat = " (flat: no up/down)" if self.hunt_flat else ""
+        self.write_local(f"[find] searching '{self._area_name(area)}' for "
+                         f"'{want}'{flat} - Find off to stop.", "#aa88cc")
+        self._find_map_tick()
+
+    def _find_map_stop(self, msg):
+        if self._find_map_job is not None:
+            self.root.after_cancel(self._find_map_job)
+            self._find_map_job = None
+        self._find_map = None
+        self._find_map_from = self._find_map_edge = None
+        if msg:
+            self.write_local(msg, "#cc9933")
+
+    def _find_map_after(self, secs):
+        self._find_map_job = self.root.after(int(secs * 1000),
+                                             self._find_map_tick)
+
+    def _find_map_tick(self):
+        """Move, wait FIND_PACE_S, repeat - but the next move is only
+        planned once the map shows you arrived, so it never sends a move
+        meant for the room you haven't reached yet."""
+        self._find_map_job = None
+        if not self._find_map:
+            return
+        if self.deadman_tripped or not (self.conn and self.conn.alive):
+            self._find_map_stop("[find] stopped (deadman / disconnected).")
+            return
+        if self.in_combat and not self.chart_ignore_combat:
+            self._find_map_after(1.0)
+            return
+        cur = self._sql_cur_vnum
+        if self._bot_area_of(cur) != self._find_map_area:
+            self._find_map_stop(f"[find] left "
+                                f"'{self._area_name(self._find_map_area)}' "
+                                "- stopped.")
+            return
+        if self._find_map_from is not None:
+            frm, sent = self._find_map_from
+            if cur == frm:
+                if time.time() - sent < self.FIND_STEP_S:
+                    self._find_map_after(self.FIND_PACE_S)
+                    return
+                self._find_map_blocked.add(self._find_map_edge)
+            else:
+                self._find_map_seen.add(cur)
+            self._find_map_from = None
+        e = self._find_map_step(cur)
+        if e is None:
+            self._find_map_stop(
+                f"[find] searched every reachable room of "
+                f"'{self._area_name(self._find_map_area)}' - no more "
+                f"'{self._find_map}'.")
+            return
+        self._find_map_from = (cur, time.time())
+        self._find_map_edge = (cur, e["direction"])
+        for c in self._edge_cmds(e):
+            self.send_line(c)
+        self._find_map_after(self.FIND_PACE_S)
+
+    def _find_map_step(self, cur):
+        """First exit toward the nearest unsearched room of the area, or
+        None. Same exit rules as Hunt: charted, untimed, inside the area,
+        and cardinal/ordinal only under Toggle flat."""
+        prev = {cur: None}
+        q = deque([cur])
+        while q:
+            u = q.popleft()
+            if u not in self._find_map_seen:
+                while prev[u][0] != cur:
+                    u = prev[u][0]
+                return prev[u][1]
+            for e in self.mapdb.iter_exits(u):
+                to = e["to_vnum"]
+                if (to is None or to in prev or e["wait_seconds"]
+                        or (u, e["direction"]) in self._find_map_blocked
+                        or (self.hunt_flat
+                            and e["direction"] not in self.CARDINAL_DIRS)
+                        or self._bot_area_of(to) != self._find_map_area):
+                    continue
+                prev[to] = (u, e)
+                q.append(to)
+        return None
+
     def cmd_wilds(self, arg):
         """`Wilds` status | `Wilds gather [terrain]` | `Wilds stop`."""
         a = arg.strip().lower().split()
         if a and a[0] == "stop":
             self._wilds_stop("[wilds] stopped.")
+            return
+        if a and a[0] == "reset":
+            self._wilds_picked = {}
+            self.write_local("[wilds] gather cooldowns forgotten - Wilds "
+                             "gather will sweep every cell again.", "#aa88cc")
             return
         grid, pos = self._wilds_grid(), self._wilds_pos
         if a and a[0] == "gather":
@@ -10949,7 +11519,8 @@ class MudClient:
             return
         if a:
             self.write_local("Usage: Wilds | Wilds gather [terrain] | "
-                             "Wilds stop   (walk: Go x,y / Go hall)",
+                             "Wilds stop | Wilds reset   "
+                             "(walk: Go x,y / Go hall)",
                              "#cc6666")
             return
         if not self._wilds_on:
@@ -11161,6 +11732,18 @@ class MudClient:
             soul = data.get("soul")
             if isinstance(soul, (int, float)):
                 self.angel_soul = soul
+            # `essence` = current Essence (gp1), `body_hp` = current
+            # Possession Health (gp2), in and out of combat (seen
+            # 2026-12-14). Both maxima stay the prompt's.
+            dirty = False
+            for key, f in (("essence", "gp1"), ("body_hp", "gp2")):
+                v = data.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                        and self.vitals.get(f) != v:
+                    self.vitals[f] = v
+                    dirty = True
+            if dirty:
+                self.update_vitals()
             self._angel_status()
             return
         if isinstance(data, dict) and self.guild.lower() == "monks":
@@ -11681,6 +12264,10 @@ class MudClient:
         This runs for a KILL too (the fight-over packet lands 2-8 lines
         before the kill text); the kill line pops it again. Skipped for the
         mob that just died, should its kill text have come first."""
+        # 3s: Char.Combat resumes the count itself on the way back in, so
+        # carrying it as well would double it (2026-12-14). 3k still needs it.
+        if getattr(self, "_gmcp_rounds", False) is True:
+            return
         key = str(enemy or "").strip().lower()
         if len(key) < 2 or not n:
             return
@@ -11795,11 +12382,15 @@ class MudClient:
         # _viking_gmcp), so they keep it; so does gentech (the hpbar prints
         # once a round, gentech_scan_line). psummon is safe either way: it
         # counts CHANGES of self.rounds, never its value.
+        # SINCE 2026-12-14 this is THE count on 3s, over the `numbers` perk
+        # line and the gentech hpbar: the mud now keeps
+        # your place on a mob when you leave and come back, so it is the
+        # better count - and _carry_rounds stands down for it.
         r = data.get("rounds")
-        if (isinstance(r, int) and not self._fff_combat
-                and not self._dmg_line_seen
-                and self.guild.lower() not in ("vikings", "gentech")):
-            self.rounds = r
+        if isinstance(r, int) and not isinstance(r, bool):
+            self._gmcp_rounds = True
+            if not self._fff_combat and self.guild.lower() != "vikings":
+                self.rounds = r
         self.vitals["enemy"] = attacker
         hp = data.get("attacker_hp")
         if isinstance(hp, (int, float)):
@@ -11913,6 +12504,7 @@ class MudClient:
             self.stat1 = self.stat2 = ""
             self.viking_spells = ""
             self._round_carry = {}      # remembered fights end with the session
+            self._gmcp_rounds = False
             self._vocab_save()
             self.set_status("disconnected")
             self.write_local("*** Disconnected ***", "#cc6666")
@@ -13531,6 +14123,102 @@ class MudClient:
                 self.vitals_max[f] = upd[f]
                 self._maxes_dirty = True
 
+    def _angel_consecrate_tick(self):
+        """Angel Consecration on autopilot. `consecrate` ONCE when Essence
+        drops under consecrate_essence_below_pct while Consecration is over
+        consecrate_min_consecration; it re-arms only once Essence is back
+        over the line, so a refused consecrate is not spammed. While it is
+        up, `cease` once the hpbar pools are full - the wellspring drains
+        Consecration and gives nothing back after that."""
+        if self.guild.lower() != "angels":
+            return
+        below = float(self.setting("consecrate_essence_below_pct", 30) or 0)
+        cur = self.vitals.get("gp1")
+        top = self.vitals.get("gp1max") or self.vitals_max.get("gp1", 0)
+        ess = 100.0 * cur / top if cur is not None and top else None
+        if ess is not None and ess >= below:
+            self._consec_sent = False
+        if getattr(self, "angel_consecrating", False):
+            if not getattr(self, "_cease_sent", False) \
+                    and self._angel_topped_up():
+                self._cease_sent = True
+                self._cease_sent_at = time.time()
+                self.send_line("cease")
+            return
+        cons = self.vitals.get("consecration")
+        need = float(self.setting("consecrate_min_consecration", 95))
+        if (below > 0 and ess is not None and ess < below
+                and cons is not None and cons > need
+                and not getattr(self, "_consec_sent", False)):
+            self._consec_sent = True
+            self.send_line("consecrate")
+
+    def cmd_consecrate(self, arg):
+        """`Consecrate` shows the auto-consecrate threshold, `Consecrate
+        <pct>` sets the Essence % it fires under, `Consecrate off` = 0.
+        Saved to the role layer like Corpse/Combat."""
+        if self.guild.lower() != "angels":
+            self.write_local("[consecrate] angels only.", "#cc6666")
+            return
+        key = "consecrate_essence_below_pct"
+        a = arg.strip().lower()
+        if not a:
+            pct = float(self.setting(key, 30) or 0)
+            need = float(self.setting("consecrate_min_consecration", 95))
+            if pct <= 0:
+                self.write_local("[consecrate] auto-consecrate is off. "
+                                 "'Consecrate <pct>' turns it on.", "#cc99ee")
+            else:
+                self.write_local(
+                    f"[consecrate] fires below {pct:g}% Essence when "
+                    f"Consecration is over {need:g}%.", "#cc99ee")
+            return
+        if a == "off":
+            pct = 0
+        else:
+            try:
+                pct = int(a)
+            except ValueError:
+                pct = -1
+            if not 0 <= pct <= 100:
+                self.write_local("[consecrate] usage: Consecrate [<0-100> "
+                                 "| off]", "#cc6666")
+                return
+        err = self.cascade.save_entry(self._routine_scope(), "settings",
+                                      key, pct)
+        if err:
+            self.write_local(f"[consecrate] {err}", "#cc6666")
+            return
+        where = self.cascade.label_for(self._routine_scope())
+        self.write_local(
+            f"[consecrate] auto-consecrate off ({where})." if pct == 0 else
+            f"[consecrate] fires below {pct}% Essence ({where}).", "#cc99ee")
+
+    def _angel_topped_up(self):
+        """HP, Essence and Possession at max - what the wellspring refills.
+        Not SP: it is not on the hpbar. An unknown or 0 max (corporeal
+        Possession is 0/0) doesn't block."""
+        for f in ("hp", "gp1", "gp2"):
+            cur = self.vitals.get(f)
+            top = self.vitals.get(f + "max") or self.vitals_max.get(f, 0)
+            if cur is not None and top and cur < top:
+                return False
+        return True
+
+    def _angel_cease_hold(self):
+        """Bots never walk away from a draining wellspring: send `cease`
+        once and hold until GMCP says it is gone (next round, ~2s), with a
+        10s net so a lost reply can't stall the bot."""
+        if not getattr(self, "angel_consecrating", False):
+            return False
+        if not getattr(self, "_cease_sent", False):
+            self._cease_sent = True
+            self._cease_sent_at = time.time()
+            self.send_line("cease")
+            self.write_local("[bot] ceasing consecration before moving on",
+                             "#888899")
+        return time.time() - self._cease_sent_at < 10
+
     def angel_scan_line(self, clean):
         """Essence and Possession Health off the prompt - their only source.
 
@@ -13570,8 +14258,12 @@ class MudClient:
             return
         # The hpbar prints once a combat round (and on `hp`, hence the
         # fight check), so it is the round count when no perk line is.
+        # A solo fight on 3s is Char.Combat's to count; a party fight is
+        # not (it gives no count of YOUR rounds with the mob on a companion).
+        gmcp = getattr(self, "_gmcp_rounds", False) is True
         if ((self.in_combat or self._party_fight) and not self._fff_combat
-                and not self._dmg_line_seen):
+                and not self._dmg_line_seen
+                and not (gmcp and not self._party_fight)):
             self._rounds_watch(self.rounds + 1, "gentech hpbar", clean)
             self.rounds += 1
         dirty = False
@@ -14373,8 +15065,9 @@ class MudClient:
             self._vnlist_finish()
 
     def cmd_mob(self, arg):
-        """`#mobs` -> DB count; `#mob <name>` -> matching mobs (name LIKE),
-        one summary line each."""
+        """`Scan` -> DB count; `Scan area` -> mobs scanned in this room's
+        area; `Scan <word>` -> the full saved scan of the mob(s) in this
+        room (see mobdb.room_scans for how <word> narrows)."""
         if self.mapdb is None:
             self.write_local("[mob] sqlite map backend not loaded.",
                              "#cc6666")
@@ -14382,22 +15075,54 @@ class MudClient:
         q = arg.strip()
         if not q:
             self.write_local(f"[mob] {self.mapdb.mob_count()} mobs in the "
-                             "database. #mob <name> to search.", "#55aacc")
+                             "database. Scan <mob> / Scan area.", "#55aacc")
             return
-        rows = self.mapdb.mobs_by_name(q)
+        area = self._scan_area()
+        if q.lower() == "area":
+            self._scan_list_area(area)
+            return
+        if not getattr(self, "_gmcp_room_seen", False):
+            self.write_local("[mob] no room mob list from GMCP yet - step "
+                             "out and back in.", "#cc9933")
+            return
+        # _gmcp_room_monsters, not _gmcp_room_mob_names: Room.Death drains
+        # only the former, so a dead mob drops out of it.
+        room = list(getattr(self, "_gmcp_room_monsters", {}))
+        found = mobdb.room_scans(self.mapdb.scanned_mobs(area), room, q)
+        if not found:
+            self.write_local(f"[mob] no scanned mob in this room matches "
+                             f"'{q}'.", "#cc9933")
+            self._scan_list_area(area)
+            return
+        for r in found:
+            for i, line in enumerate(mobdb.format_scan(r)):
+                self.write_local(line, "#ccccff" if i == 0 else "#8899aa")
+
+    def _scan_area(self):
+        """This room's area name: the map's (what vscan saves are filed
+        under), else GMCP Room.Info's, else None."""
+        name = self._area_name(self._bot_area_of(self._sql_cur_vnum))
+        if name != "?":
+            return name
+        return getattr(self, "gmcp_room_area", None) or None
+
+    def _scan_list_area(self, area):
+        if not area:
+            self.write_local("[mob] this room's area is unknown.", "#cc9933")
+            return
+        rows = self.mapdb.scanned_mobs(area)
         if not rows:
-            self.write_local(f"[mob] no match for '{q}'.", "#cc9933")
+            self.write_local(f"[mob] nothing scanned in {area} yet.",
+                             "#cc9933")
             return
-        self.write_local(f"[mob] {len(rows)} match '{q}':")
-        for r in rows[:25]:
+        self.write_local(f"[mob] {len(rows)} scanned in {area}:")
+        for r in rows:
             cls = r["class"]
             self.write_local(
-                f"  {r['name']}  @ {r['area_name'] or '?'}"
+                f"  {r['name']}"
                 + (f"  {r['race']}" if r["race"] else "")
-                + (f"  class {cls:,}" if cls is not None else "")
-                + (f"  aggr" if r["aggressive"] else ""))
-        if len(rows) > 25:
-            self.write_local(f"  ... and {len(rows) - 25} more")
+                + (f"  class {cls:,}" if isinstance(cls, int) else "")
+                + ("  aggr" if r["aggressive"] else ""))
 
     # ---- Mob database (vscan1 capture, see mobdb.py) -------------------
     def vscan_scan_line(self, clean):
@@ -14818,6 +15543,7 @@ class MudClient:
         # "guarding each read site individually kept missing the next one".
         ("_last_damage_t", lambda: 0.0),
         ("_dmg_line_seen", lambda: False),
+        ("_gmcp_rounds", lambda: False),
         ("_last_kill_name", str), ("_last_kill_at", lambda: 0.0),
         ("_gmcp_room_items", set), ("_gmcp_room_monsters", dict),
         ("_gmcp_room_mob_names", dict),
@@ -14858,6 +15584,15 @@ class MudClient:
         ("_cube_ends", set),
         ("_cube_goal", lambda: None), ("_cube_why", str),
         ("_cube_find", lambda: None), ("_cube_seen", set),
+        ("_wilds_find", lambda: None), ("_wilds_find_last", lambda: None),
+        ("_wilds_find_seen", set),
+        ("_find_map", lambda: None), ("_find_map_area", lambda: None),
+        ("_find_map_seen", set), ("_find_map_blocked", set),
+        ("_find_map_from", lambda: None), ("_find_map_edge", lambda: None),
+        ("_find_map_job", lambda: None), ("_sql_virtual", set),
+        ("_bot_battle", lambda: False),
+        ("_field", lambda: None), ("_field_last", lambda: None),
+        ("_field_pend", list), ("_wf_chat", lambda: None),
         ("_overview_good", lambda: None),
         ("gentech", dict), ("_gentech_line", str), ("_gentech_bar", str),
         ("cyborg", dict), ("_cyborg_line", str),
@@ -15173,8 +15908,8 @@ class MudClient:
         "Mapfind", "Mapgo", "Mapsync",
         "Vskills", "Missionlist", "VNlist",
         "Chaossea", "Pouchtrim", "Cube", "Satchel",
-        "Herds", "Craft", "Wilds",
-        "Toguild", "toguild")
+        "Herds", "Craft", "Wilds", "Find", "Battle", "Highlight",
+        "Toguild", "toguild", "Consecrate")
 
     # ------------------------------------------------ smart dictionary
     def _vocab_path(self):
@@ -15332,7 +16067,22 @@ class MudClient:
             self._speedwalk_remaining = 0
         if manual and self.walk and depth == 0:
             self.cancel_walk()
-        for cmd in self.split_commands(raw):
+        cmds = self.split_commands(raw)
+        for i, cmd in enumerate(cmds):
+            # `#wait <seconds>` inside a command line or alias body: the
+            # rest of the line runs after that delay (e.g. testmob:
+            # 'uc %1;#wait 0.1;stat %1;#wait 0.1;dest %1'). Re-double the
+            # separator so a literal one survives the second split.
+            m = re.match(r"#wait\s+(\d+(?:\.\d+)?)\s*$", cmd.strip(), re.I)
+            if m:
+                rest = sep.join(c.replace(sep, sep + sep)
+                                for c in cmds[i + 1:])
+                if rest:
+                    self.root.after(
+                        int(float(m.group(1)) * 1000),
+                        lambda b=rest, d=depth + 1, mn=manual, g=gated:
+                            self.process_input(b, d, manual=mn, gated=g))
+                return
             expanded = self.expand_alias(cmd, depth, manual, gated)
             if expanded is None:
                 continue
@@ -15505,6 +16255,7 @@ class MudClient:
             self._last_move = cmd.strip()
             self.last_sent = time.time()
             self._wilds_on_send(cmd)
+            self._field_on_send(cmd)
             if manual:
                 self.last_manual = time.time()
             # tt++ map: move the marker now rather than waiting on a room
@@ -15878,6 +16629,11 @@ class MudClient:
     def track_combat_line(self, clean):
         self.note_corpse_line(clean)
         self._note_refused_move(clean)
+        # The hpbar prints every combat round, for every guild, and is the
+        # heartbeat _combat_stale_check reads: only Din has the damage line,
+        # and Char.Combat skips rounds where the mob hits the merc.
+        if HPBAR_RE.match(clean):
+            self._last_damage_t = time.time()
         # The burst line lands BEFORE the round's damage line, never
         # after it, so latching here attributes it to the right round.
         # str(): this runs on EVERY combat line, and the value comes from
@@ -15903,8 +16659,9 @@ class MudClient:
                 # The #dmg tallies above still count it - the damage was
                 # really dealt. Only the "a fight is happening" half is
                 # skipped for a swing landing on a corpse.
-                self._rounds_watch(self.rounds + 1, "damage line", clean)
-                self.rounds += 1
+                if getattr(self, "_gmcp_rounds", False) is not True:
+                    self._rounds_watch(self.rounds + 1, "damage line", clean)
+                    self.rounds += 1        # 3k only - GMCP counts on 3s
                 self.in_combat = True
                 # The heartbeat _combat_stale_check reads. This branch is
                 # the ONLY thing that sets in_combat once FFF is gone, so
@@ -16485,11 +17242,10 @@ class MudClient:
         return ("role" if "role" in self.cascade.active_scopes()
                 else "character")
 
-    # How long in_combat may stand with no blow landing before the fight is
-    # assumed over. 3s rounds are 2s and are never skipped (2,305 consecutive
-    # Char.Combat rounds across every capture rose by exactly 1), so 3s is
-    # one round's grace.
-    COMBAT_STALE_S = 3
+    # How long in_combat may stand with no hpbar (or blow) before the fight
+    # is assumed over. Rule: no hpbar for 3 rounds, of
+    # 2s each. 3s (one round) dropped live fights whenever a round ran late.
+    COMBAT_STALE_S = 6
 
     # How long after a kill a damage line naming that same mob is read as
     # the tail of the killing round rather than a new fight.
@@ -16577,6 +17333,10 @@ class MudClient:
         self.write_local(
             f"[combat] no blow landed for {int(secs)}s - fight assumed "
             "over (#cstats to check, combat_stale_s to tune).", "#888899")
+        # Battle: the enemy broke and ran, so there is no kill text - run
+        # the Corpse routine anyway (bladesinger revalrie tops you up fast)
+        if self._bot_on and self._bot_battle:
+            self._fire_corpse()
 
     # ---- Combat (baseline per-fight routine) ------------------------------
     def _combat_enemy_live(self):
@@ -17988,6 +18748,8 @@ class MudClient:
             self.cmd_pouchtrim(arg)
         elif name == "satchel":
             self.cmd_satchel(arg)
+        elif name == "consecrate":
+            self.cmd_consecrate(arg)
         elif name == "herds":
             self.cmd_herds(arg)
         elif name == "craft":
@@ -17996,6 +18758,12 @@ class MudClient:
             self.cmd_vn(arg)
         elif name == "wilds":
             self.cmd_wilds(arg)
+        elif name == "find":
+            self.cmd_find(arg)
+        elif name == "battle":
+            self.cmd_battle(arg)
+        elif name == "highlight":
+            self.cmd_highlight(arg)
         elif name == "track":
             self.cmd_track(arg)
         elif name == "untrack":
@@ -18400,308 +19168,223 @@ class MudClient:
 
 
 HELP_TEXT = """\
-CLIENT COMMANDS   (full reference: docs/COMMANDS.md)
-  #connect [host port] | #disconnect | #reload (cascade + scripts)
-  #hotswap  reload katmud_lib INTO the running client (#reload plus the
-      python code). Keeps the session and everything on it - a bot
-      mid-route, Chaossea's visited rooms - so no relaunch.
-  #alias name = cmds | #alias name | #aliases   (character scope;
-      use Tools > Aliases & Triggers for other scopes)
-  #trigger /regex/ = cmds | #trigger /regex/ | #triggers
-      (loop guards: a trigger that fires in a runaway loop is auto-suppressed;
-      a flood of >25 trigger-fires in 3s PAUSES all triggers until #reload.
-      A trigger's json may set "cooldown": <secs> to block fast refire, or
-      "recursion_limit": <n> (0 = unlimited) to ALLOW a MUD-forced loop to fire
-      that many times - it's also exempt from the flood breaker.)
-  #trigmode /regex/ = party|noparty|always | #party [on|off]
-  #gag /pattern/ | #gags | #keys
-  #chatgag /pattern/ | #chatgags   (filter the chat/tell pane only)
-  #ignore [name]                  (toggle: hide a player's chat + tells
-                                   everywhere; no name = list)
-  #guild                          (active guild + its layer file path)
-  #deadman <minutes|off> | #mip | #mipraw | #raw | #markers | #vperf
-  #gmcpsub | #gmcpsend <payload>   (#gmcpsub reprints the last
-      Core.Supported - the package surface and what you are subscribed to,
-      which MOVES between mud builds; #gmcpsend sends a raw GMCP message)
-  #roomrefresh [info|contents|map]   (GMCP probe: re-ask for the Room
-      packages for the room you are standing in and report what comes back
-      and how fast. Charts nothing - a solicited Room.Info is
-      indistinguishable from a move, so the window suppresses charting.)
-  #cstats [clear] | #hpbar | #chartdebug   (state debug: #cstats reports
-      the in_combat/enemy/Run flags ('#cstats clear' forces it off);
-      #hpbar dumps the raw + stripped FFF I/J bars; #chartdebug traces the
-      charting gate - each pump/arrival/edge, so wrong-room edges and
-      stalls are visible)
-      (#vperf: time the Viking BBE feed - packet rate, merge vs render
-      cost, per-tab render breakdown; reports every 5s)
-      (#markers: report room mob(italic)/player(underline) marker lines -
-      needs 'aset look_monster italics' + 'aset look_player underline')
-  #viking                         (Vikings: open the status window)
-  #vmarks                         (Vikings: guild-map coordinate
-      landmarks; #go <name> walks there, or click the Map tab)
-  VN <id> <start> <dest>          (Vikings: run a newbie fetch errand -
-      accept <id>, walk to <start>, fetch, walk to <dest>, submit)
-  Wilds | Wilds gather [terrain] | Wilds stop
-      (Shamans, in the wilds: where you are; walk to the nearest cell not
-      shgathered in 3h and gather, repeat; Go x,y / Go hall walks. Type
-      shmap if the position is ever unknown)
-  Corpse | Corpse [solo] <cmds> | Corpse party <cmds> |
-  Corpse on | Corpse off | Corpse [solo|party] clear
-      (on-kill loot routine: bare Corpse shows the solo/party commands,
-      their source layer and which is active. Separate commands with '/',
-      NOT ';' - 'Corpse bury corpse/glance' is stored as
-      'bury corpse;glance'. Saved to the role layer (this character, in
-      this guild, on this mud).
-      'Corpse off' SWITCHES IT OFF but keeps the commands, so 'Corpse on'
-      re-arms without retyping them; 'Corpse clear' is the one that wipes
-      the string. A routine inherited from a broader layer can't be
-      deleted from here, so clear overrides it as empty and says so.)
-  Corpse presets | Corpse preset <name> | Corpse preset save <name> |
-  Corpse preset delete <name>
-      (named corpse routines: save the current solo/party routine under
-      a name, then switch between them. Same scope as the routine.)
-  Mapfind <text> | Mapgo <id>
-      (tin-backend map, e.g. 3k: Mapfind lists every room whose name or
-      area matches, with each one's id and EXIT LIST - which is how you
-      tell apart the several rooms sharing a name (a whole level of
-      Section Z is called 'Section 42'). Mapgo pins the map to one of
-      them when the locator has lost track. Mapgo does not verify you
-      are really there. Bare 'Mapfind' glances and pins the map itself
-      when exactly one room matches the name + exits; otherwise it lists
-      the lookalikes for Mapgo.)
-  Combat | Combat <cmd> | Combat if <round> <hp%> <cmd> | Combat rem <cmd>
-  | Combat rem if <round> <hp%> | Combat off/on | Combat clear
-      (baseline per-fight routine: 'Combat <cmd>' ADDS <cmd> to the list
-      always run at the start of a fight; 'Combat if <round> <hp%> <cmd>'
-      adds a conditional that fires once the fight has gone <round> rounds
-      with the enemy still at/above <hp%> (e.g. 'Combat if 5 90 evoke age').
-      'rem' removes one entry, 'off'/'on' disable/re-enable without losing
-      the lists, 'clear' wipes them. Requires a live tracked enemy and is
-      suppressed mid-sprint (a manual multi-room speedwalk not yet
-      finished) unless a bot/walker is driving. '/' inside one entry for
-      multiple commands, same as Corpse. Saved to the character layer.)
-  Reminder <time> <text> | Reminder every <time> <text> | Reminder |
-      Reminders | Reminder clear [id|all|expired]   (timer shared across
-      muds and characters, e.g. 'Reminder 5m buff wore off', 'Reminder
-      1h30m reboot soon'. Bare Reminder/Reminders lists what is pending.
-      A fired reminder stays listed as expired for an hour, then goes;
-      'Reminder clear expired' drops them early.)
-  Track <name> [low] | Untrack <name> | Track   (Necro: watch a power/
-      reagent count in the info pane; dim-red when below <low>. Counts
-      refresh from 'powers' / 'gs' readouts. Bladesinger: Track a skill
-      (e.g. Track soul aegis) to see GXP still needed to raise it;
-      costs refresh from the 'skills' readout, spendable GXP live.
-      Viking: Track a skill (e.g. Track odruna) to see the pool GXP and
-      daler still needed; costs refresh from Vskills, pools live.
-      Shaman: Track a skill (e.g. Track visus spiritualis) to see the
-      category GXP still needed; costs refresh from shskills, GXP live.)
-  #dmg [reset] | #var [name = value]
-  #tellsound <path.wav|beep|off> | #trigsound /pattern/ = <snd>
-  #histmin <n> | #separator <char>
-  #go <name> | #stop | #speedruns [filter] | #maploc
-  Bot | Bot mapless | Bot off   (roam the current room's AREA, fighting
-      aggro mobs as they engage, then moving on; needs the sqlite map,
-      autocombat, and the two room-marker asets - see #markers. Empty rooms
-      are skipped instantly; rooms with a non-party player are ceded.
-      'Bot mapless' drops the map requirement entirely - roams by direction
-      only, for zones that can't be charted, e.g. every room sharing one
-      vnum. No area-left stop; deadman trip stops in place, not walk-home.)
-  Hunt | Hunt mapless | Hunt off   (like Bot but ACTIVELY attacks any mob
-      it finds: uses guild setting autoattack_command if set (a '{t}' token
-      is replaced with the mob keyword from the italic line), else
-      'kill <keyword>'. Skips non-party players. Party = pwho roster +
-      setting bot_party_whitelist. Same deadman return-to-start (mapless:
-      stops in place instead). Biases movement toward the 3s minimap's mob
-      cells when present (charted only - mapless has no minimap to bias
-      from). Toggle flat makes it skip up/down exits. wander_clear_limit
-      (default 50, 0=off) replaces hunt_clear_limit's no-combat stop when
-      mapless.)
-  Hunt <target> | Hunt mapless <target>   (same roam, but only kills that
-      target: sends 'kill <target>' in any room with a mob, moving on when the
-      MUD answers "There is no <target> here." Overrides a self-targeting
-      autoattack_command; a '{t}' one gets the target substituted. Still
-      cedes rooms holding a non-party player. Note hunt_clear_limit still
-      counts target-less rooms as 'no combat' - raise it or set it to 0 for
-      a long targeted sweep.)
-  Hunt <target> <watch>   (e.g. 'Hunt einherjer eihwaz' - farm einherjer
-      until eihwaz shows up. When a mob line in the room matches <watch> the
-      hunt STOPS in place and alerts: bar in the main pane + tell_sound + an
-      ntfy push if ntfy_topic is set. Checked before the attack and before
-      the player-skip, so it never kills past the watch mob or misses one in
-      a ceded room; matched only against the italic look_monster lines, so
-      chat can't false-alarm it. Checked on room entry and after every kill
-      (the post-kill glance), NOT during a fight - a watch mob that arrives
-      and leaves mid-fight is missed; one still standing there is caught by
-      that glance. Both keywords are
-      single words. Works with the mapless and Fence forms too:
-      'Hunt mapless einherjer eihwaz', 'Fence se einherjer eihwaz'.)
-  Fence <dir> [target] [watch]   (THE DIRECTION IS THE WAY YOU WILL *NOT*
-      GO. Hunts in any direction from this room EXCEPT <dir> - so
-      'Fence se' beside a se exit you want left alone hunts everything
-      else and never takes it. It DOES fight in the room you are standing
-      in. <dir> must be a real exit of that room, and may be a NAMED one
-      ('Fence leave', 'Fence enter'), not just a compass point.
-      Fence is for staying on ONE level: another level usually means
-      another difficulty band, so a Fence run is locked to the eight
-      compass directions for its whole duration - no u, d, enter or leave,
-      whatever Toggle flat says (the toggle itself is left alone).
-      Typical use: speedrun in, step past the entrance room, then Fence
-      the way back so the roam can't wander out or re-hit a non-combat
-      NPC at the door. Was 'Hunt <dir>', which meant the opposite - the
-      direction to START in - and is now refused with a pointer here.)
-  Hunt debug | Bot debug | Fence debug   (toggle per-room reporting: ready
-      time, trigger, mob/player flags, decision.)
-  Chaossea | Chaossea fight | Chaossea resume | Chaossea clear |
-      Chaossea off  (Sea of Chaos: builds a
-      session-local fake-room map from directions taken (no roomid - that
-      zone shares one vnum and regenerates per visit). Movement always
-      dives a 'down' exit on sight, else prefers unexplored directions,
-      else BFS-retraces the temp map to the nearest still-unexplored room.
-      Never goes UP (nor 'out'): the Sea is descended, and climbing let
-      the frontier plan a route the dive rule then cancelled on arrival,
-      oscillating between two rooms forever. A room whose only way on is
-      up is a dead end and stops the bot.
-      Plain Chaossea: examines every mutant it meets ('examine mutant'/
-      'mutant 2'/...), fights ones carrying 'a chaotic charm' or 'a cube of
-      raw chaos' (whichever you still need), or that aggro/block you, loots
-      via 'get all' + an explicit 'get charm' (bind-on-pickup), retreats
-      ('retreat from the sea') and stops once you have both. Chaossea
-      fight: kills every mutant it meets and ignores all drops, no stop
-      condition besides deadman/manual off. Deadman trip stops either mode
-      in place - no verified path home. 'Chaossea clear' wipes the temp map
-      and re-seeds from this room without restarting.)
-  Run <bot> here          (start at the step for the room you are in -
-      Mapgo to the room first, then this picks up where the run left off,
-      e.g. after Section Z's 'pause game'. Reports the choices when the
-      route passes through the room twice, and says so plainly when the
-      bot's path can't be placed on the map.)
-  pause game / unpause game   (Section Z, 3k: not client commands - they
-      go to the MUD as typed - but 'pause game' notes the room you are in
-      (saved per character, so it survives a relaunch) and 'unpause game'
-      pins the map back to it on arrival, so you can go straight to
-      'Run <bot> here' instead of Mapfind/Mapgo. If the unpause is refused
-      mud-side - dungeon cleared or expired, or 'reset dungeon' made a new
-      instance - the room text won't match and the map is left alone.)
-  Run <bot> [loop] [step] | Run resume | Run | Run off   (path bot from
-      muds/<mud>/bots/*.json: walks the route; kills target mobs (whole-
-      line match, or a keyword via "contains"); loots via after_kill;
-      skips rooms with a non-party player or a skip_phrase; loops or
-      returns to start. Bare Run
-      lists bots / shows progress; 'Run resume' restarts the last bot from
-      its in-memory step index.)
-  Explore fence <dir> [<dir>...]   (Explore, but never take those exits
-      from THIS room - not probed, not walked through. Leaves a neighbouring
-      area or a nasty wing alone; anything beyond that is reachable another
-      way still gets charted.)
-  Explore | Explore off    (auto-chart the current area's open stubs: probes
-      each unmapped exit through the charting gate, filling the map outward.
-      Only cardinal/ordinal exits are auto-walked; up/down/enter/out etc. are
-      flagged for manual review. Adjudicable mischarts (two exits to one room;
-      two rooms reaching one room the same direction) are auto-re-charted.
-      Unrated rooms are walked-to and rated, folding genuine holes into the
-      area; overland borders rate area-less and are left. Short hops (<=2 rooms)
-      stay gated/charting-on so a probe never charts from a stale room; only a
-      jump >2 rooms away drops charting for a fast (arrival-verified) walk. When
-      done it walks back to the room you started in. Needs the sqlite map; auto-
-      enters Chart mode. Pauses in combat, stops on deadman - supervise it. Bare
-      Explore = stubs left.)
-  Mapcheck    (read-only audit of the current area: lists mischarts (reverse
-      contradictions, same-direction collisions, dupe-target exits), unrated
-      in-area rooms, and non-cardinal stubs without changing the map.)
-  Mapwipe [confirm]   (DELETE all rooms+exits of the current area for a clean
-      re-chart - the area name is kept, inbound doors become stubs. Bare
-      Mapwipe previews; 'Mapwipe confirm' does it. Stop Explore first.)
-  Agent [on|hunt|explore|status|off|debug]   (autonomous assistant: charts
-      the whole area (Explore) then sweeps it (Hunt), healing/fleeing via the
-      active guild's profile, with a safety gate (area top class vs your best
-      kill) before hunting. hunt/explore = that phase only. Deadman walks home
-      then stops. Bare Agent = status; Agent debug = per-tick goal.)
-  Gswap <guild> | Gswap    (switch the active guild live this session -
-      reloads the cascade + guild hooks, no relaunch; bare Gswap lists guilds)
-  Reagents [n]             (Necro: 'gs' then buy each reagent up to n
-      (default 999), skipping bloodmoss, using the fresh gs counts)
-  Vskills                  (Viking: send 'vskills' and READ it (not swallow)
-      to refresh the Skills tab's GXP pools + per-skill training costs. Daler
-      and the 4 pools stream live over GMCP; the skill list updates on demand.)
-  Pouchtrim                (Viking: read 'vpouch' and discard all but one
-      of every T1 and T2 mushroom; T3+ is left alone.)
-  Craft                    (3s: open the Crafting panel - build timers, ready
-      to collect, tokens, souls, skills. Fed by GMCP; the tick, universal
-      tokens, legacy XP and essence fill in when you type cscore / cenchant.
-      Alerts: Toggle cbuilt | cready | cwell | crank | csound.)
-  Satchel                  (read 'stashlist', then combine fragments into
-      essences and essences into hearts, one quality at a time, and stash
-      the results back.)
-  Missionlist [top5]        (Viking: send 'vtrade prices' + 'vmission
-      list' and recommend which missions to accept for the highest total
-      NET daler (reward minus the market value of the goods delivered)
-      without exceeding current warehouse stock or your remaining daily
-      quota. 'top5' ignores the quota and shows the best 5 anyway.)
-  VNlist [metric] [top5] | clear   (Viking: send 'vtrade prices' +
-      'vmission newbie' and recommend the highest-'metric' newbie errands
-      up to your remaining daily quota. metric is 'daler' (default - NET
-      value: daler + market value of the goods awarded) or one of timber/
-      iron/furs/fish/grain/mead - newbie errands cost nothing to
-      accept, so it's a plain top-N pick, no stock to conflict over.
-      'top5' ignores the quota and shows the best 5 anyway. `VNlist
-      clear` wipes the Newbie Errands section from the info pane without
-      re-reading the board.)
-  #kills | #kills all | #kills mobs [name]   (every kill is recorded as
-      one line in logs/kills.tsv: mob, killer, rounds, XP, the token and
-      soul it paid, area. #kills shows this character's totals, top 3 and
-      last 10 kills; all = every character; mobs = grouped by mob.)
-  #kills best [all]   (kill tracker window: best XP a kill and XP/min by
-      area, this character (all = everyone) on this mud. Click an area or
-      monster to open it, double-click a kill room to Go there.)
-  Scan [name] | #mobs | #mob <name>   (mob database: Scan/#mob <name>
-      searches, no arg = count. Any character can look up; auto-filled from
-      Din's 'vscan1' reports, keyed by name+area of the current room.)
-  #landmark | #landmark list                  (tin: list saved landmarks)
-  Landmark | #landmark [list]   (list saved landmarks with their room
-      numbers; 'Go <name>' travels to one. Both backends.)
-  #landmark add <name> [desc] | #landmark del <name>
-  #map here | on | off | rate | new   (mapping mode & room info;
-      'new' bootstraps a blank map from the current room)
-  #mapdebug   (tin maps: narrate every sent command and room packet -
-      what the map said the exit led to, whether the marker moved,
-      and whether a packet spent a move credit or went to on_room.
-      For diagnosing a marker that stops advancing. Off by default.)
-  #clearchat | #chatclear         (clear the chat/tell pane)
-  speedwalk: line starts with ';' -> ;15el8esr(open gate)q
-      letters from cascading 'speedwalk' map (see global.json);
-      anything unmapped goes in (); counts apply to either
-  #record [scope]                 (record next observed edge; tin maps)
-  #mapfix <dir> cmd|setup|return|wait <value> | <dir> relink <vnum|clear>
-      | <dir> clear    (sqlite maps: special exits; relink repoints the
-      exit's destination)
-  Chart                  (sqlite: toggle map-building mode - location is
-      proven by the room packet and input is gated one move at a time;
-      Esc clears the queue. Following mode otherwise tracks you live.)
-  Chart <entry> [return] [simple] | Chart off   (one-shot auto-charter: take
-      <entry> into an area, chart every room + complete every stub (bounded to
-      the entry room's rated area), then return to start and report. 'simple' =
-      compass exits only; optional <return> cmd for an asymmetric entry. Pauses
-      in combat, stops on deadman/#stop - supervise it.)
-  Areadetail   (this room's area: name, coder, rooms charted, every mob
-      vscan'd there with its class, untested exits by room, and charted
-      exits that lead into other areas or unrated rooms)
-  Maproom | Maprerate | Mapnote <text> | Mapnote clear   (room details
-      / notes; Maprerate re-sends the rating request for this room)
-  Mapoverland <name> | Mapoverland   (name the area-less overland you stand
-      on, e.g. 'Mapoverland Science Overland', so Explore and the map pane
-      treat it as an area; bare re-floods a named overland)
-  Maplink <dir> [command] <destvnum> | Mapunlink <dir>|<command>
-      (manually fix an exit; bare Go/Landmark/Mapfix/Chart/Map* work
-      without the #; lowercase passes through to the MUD)
-  Toggle [name] | Toggles          (list/flip side-pane switches:
-      charting = map building, mapdetail = room info in the pane,
-      necroguard = auto con/protection/veil (Necro); switches persist
-      per character, except charting which boots off)
-  #log [file] (capture EVERYTHING: text + MIP; toggle) | #help
-SCRIPT HOOKS (katmud_scripts.py, #reload to refresh)
-  on_connect(client) | on_line(client, clean) |
-  on_command(client, cmd) | on_mip(client, tag, data) |
-  on_vitals(client, v) | on_tick(client)
+CLIENT COMMANDS - one per line. Full details: docs/COMMANDS.md
+Capitalised words (Bot, Go, Map*...) work without '#'; lowercase goes to the MUD.
+
+== CONNECTION & CONFIG ==
+  #connect [host port]                connect; host/port override the profile
+  #disconnect                         drop the connection
+  #reload                             reload the config cascade + katmud_scripts.py
+  #hotswap                            #reload plus the Python code, keeping the live session and bots
+  #guild                              active guild and its layer file path
+  Gswap <guild>                       switch the active guild live, no relaunch
+  Gswap                               list guild layers for this mud
+  Toggle <name>                       flip a side-pane switch (charting, mapdetail, flat, necroguard, blur...)
+  Toggle                              list every switch and its state (also: Toggles)
+  #separator <char>                   change the command separator (default ;)
+  #histmin <n>                        only keep commands longer than n chars in history
+  #tellsound <path.wav|beep|off>      sound on an incoming tell
+  #log [file]                         toggle capturing EVERYTHING (text + protocol) to a log
+  #help                               this list
+
+== INPUT ==
+  ;15el8esr(open gate)q               speedwalk: line starts with the separator; letters from 'speedwalk'
+  ;;                                  a doubled separator is a literal character
+
+== ALIASES, TRIGGERS, GAGS, CHAT ==
+  #alias <name> = <cmds>              add/replace an alias (character layer; %1-%9, %*)
+  #alias <name>                       delete that alias
+  #aliases                            list aliases with their source layer
+  #trigger /<regex>/ = <cmds>         add/replace a trigger (character layer)
+  #trigger /<regex>/                  delete that trigger
+  #triggers                           list triggers with layer, sound and party mode
+  #trigmode /<regex>/ = <mode>        party | noparty | always
+  #trigsound /<regex>/ = <snd>        attach a sound (path.wav | beep | off) to a trigger
+  #party [on|off]                     set/toggle party mode (decides which trigmode triggers fire)
+  #gag /<pattern>/                    toggle a gag: matching lines are hidden
+  #gags                               list gags
+  #chatgag /<pattern>/                toggle a gag on the chat/tell pane only
+  #chatgags                           list chat gags
+  #ignore <name>                      toggle hiding a player's chat + tells everywhere
+  #ignore                             list ignored players
+  #clearchat                          clear the chat/tell pane (also: #chatclear)
+  #keys                               list keybindings and their source layer
+  #var <name> = <value>               set a script variable
+  #var [name]                         show one variable, or list all
+  loop guards: a runaway trigger is auto-suppressed; >25 fires in 3s pauses all
+  triggers until #reload. JSON keys: "cooldown": <secs>, "recursion_limit": <n>.
+
+== FIGHT ROUTINES, LOOT, TRACKING ==
+  Corpse                              show the on-kill loot routine (solo/party, layer, which is active)
+  Corpse [solo] <cmds>                set the solo routine; separate commands with '/', not ';'
+  Corpse party <cmds>                 set the party routine (falls back to solo if unset)
+  Corpse off                          switch it off, keeping the commands
+  Corpse on                           re-arm it
+  Corpse [solo|party] clear           wipe the routine
+  Corpse presets                      list saved routines
+  Corpse preset <name>                switch to a saved routine
+  Corpse preset save <name>           save the current routine under a name
+  Corpse preset delete <name>         delete a saved routine
+  Combat                              show the per-fight routine
+  Combat <cmd>                        add a command run at the start of every fight
+  Combat if <round> <hp%> <cmd>       add one that fires after <round> rounds with enemy >= <hp%>
+  Combat rem <cmd>                    remove an always-run command
+  Combat rem if <round> <hp%>         remove a conditional
+  Combat off                          disable without losing the lists (Combat on re-enables)
+  Combat clear                        wipe the lists
+  Track <name> [low]                  watch a skill/power/reagent in the info pane (see guild sections)
+  Untrack <name>                      stop tracking it
+  Track                               list what is tracked
+  Reminder <time> <text>              one-shot reminder, e.g. 'Reminder 1h30m reboot soon'
+  Reminder every <time> <text>        repeating reminder
+  Reminder                            list pending reminders (also: Reminders)
+  Reminder clear [id|all|expired]     cancel one, all, or drop the already-fired ones
+
+== BOTS & AUTOMATION ==
+  #stop                               kill switch for Bot/Hunt/Fence/Run/Explore/Chart/Agent/macros (not Chaossea)
+  Esc                                 panic key: unfreeze output, else stop automation, else clear input
+  #deadman <minutes|off>              idle cutoff: stop automation after N minutes without input
+  Bot                                 roam this area, fighting aggro mobs as they engage
+  Bot mapless                         same, by direction only (zones that can't be charted)
+  Hunt                                roam this area and actively attack every mob
+  Hunt mapless                        same, by direction only
+  Hunt <target>                       roam, killing only <target>
+  Hunt <target> <watch>               farm <target>; stop and alert when <watch> shows up
+  Hunt mapless <target> [watch]       mapless targeted hunt
+  Fence <dir> [target] [watch]        hunt every way from here EXCEPT <dir>; one level only
+  Hunt off                            stop Hunt/Fence (Bot off stops Bot)
+  Hunt debug                          toggle per-room reporting (also: Bot debug, Fence debug)
+  Run <bot> [loop] [step]             run a fixed-route bot from muds/<mud>/bots/*.json
+  Run <bot> here                      start at the step for the room you are in
+  Run resume                          restart the last bot from where it stopped
+  Run                                 list bots, or show progress
+  Run off                             stop
+  Agent [on|full]                     chart the whole area, then hunt it, healing/fleeing per guild
+  Agent hunt                          hunt phase only (Agent explore: explore phase only)
+  Agent status                        mode, phase, goal, hp and pools (bare Agent too)
+  Agent debug                         toggle per-tick goal reporting
+  Agent off                           stop
+  Chaossea                            Sea of Chaos: find charm + cube, then retreat
+  Chaossea fight                      kill every mutant, ignore drops
+  Chaossea resume                     resume the previous run
+  Chaossea clear                      wipe the temp map without restarting
+  Chaossea off                        stop (#stop does NOT stop Chaossea)
+  pause game / unpause game           3k Section Z: sent to the MUD; also remembers/restores the room
+
+== MAPPING & TRAVEL ==
+  Go <name>                           walk to a landmark (also: #go)
+  Landmark                            list landmarks with room numbers (also: #landmark list)
+  #landmark add <name> [desc]         save the current room as a landmark
+  #landmark del <name>                delete a landmark
+  #speedruns [filter]                 list speedrun destinations (tin map)
+  Chart                               toggle map-building mode (input gated one move at a time)
+  Chart <entry> [return] [simple]     auto-chart a whole area through <entry>, then come back
+  Chart off                           stop the auto-charter
+  Explore                             auto-chart this area's open stubs (while running: stubs left)
+  Explore fence <dir> [<dir>...]      Explore, but never take those exits from this room
+  Explore off                         stop
+  Mapcheck                            read-only audit of this area's mischarts and unrated rooms
+  Mapwipe                             preview wiping this area's rooms and exits
+  Mapwipe confirm                     DELETE this area's rooms and exits for a re-chart
+  Areadetail                          this area: coder, rooms, mobs seen, untested exits
+  Maproom                             full details for the current room
+  Maprerate                           re-send the rating request for this room
+  Mapnote <text>                      attach a note to this room
+  Mapnote clear                       clear the room note
+  Mapoverland <name>                  name the area-less overland you stand on as an area
+  Mapoverland                         re-flood a named overland to pick up new rooms
+  Maplink <dir> [cmd] <destvnum>      manually chart an exit
+  Mapunlink <dir|cmd>                 remove a charted exit
+  Mapfix <dir>                        show a special exit's record
+  Mapfix <dir> <field> <value>        set cmd | setup | return | wait on a special exit
+  Mapfix <dir> relink <vnum|clear>    repoint an exit's destination
+  Mapfix <dir> clear                  clear the special-exit record
+  Mapfind <text>                      tin map: list rooms matching a name/area, with ids and exits
+  Mapfind                             glance and pin the map if exactly one room matches
+  Mapgo <id>                          tin map: pin the map to that room
+  #map here                           current room: vnum, area, charted exits (bare #map too)
+  #map on                             resume charting/mapping (#map off pauses)
+  #map rate                           re-rate the current room
+  #map new                            tin map: bootstrap a blank map from this room
+  #maploc                             current vnum / located room, or candidates
+  #record [scope]                     tin map: record the next observed edge
+
+== KILLS, MOBS, STATS ==
+  #kills                              this character's kill totals, top 3 and last 10
+  #kills all                          the same across every character
+  #kills mobs [name]                  kills grouped by mob
+  #kills best [all]                   kill tracker window: best XP and XP/min by area
+  Scan <name>                         search the mob database (also: #mob <name>)
+  Scan                                mob count (also: #mobs)
+  #dmg                                damage table: rounds, hits, damage per round/hit
+  #dmg reset                          zero the damage tracker
+
+== DEBUG & PROTOCOL ==
+  #cstats                             combat state flags (in_combat, enemy, Run)
+  #cstats clear                       force in_combat off when stuck
+  #hpbar                              dump the raw + stripped hpbar fields
+  #chartdebug                         toggle the chart-gate trace
+  #mapdebug                           tin map: narrate every command and room packet
+  #markers                            report mob/player marker lines (needs the italics/underline asets)
+  #raw                                toggle raw output display
+  #mip                                re-send the MIP handshake
+  #mipraw                             toggle raw MIP display; off writes logs/mip_<time>.log
+  #gmcpsub                            reprint the last Core.Supported (packages + subscriptions)
+  #gmcpsend <payload>                 send a raw GMCP message
+  #roomrefresh [info|contents|map]    re-ask GMCP for this room's packages and time the reply
+
+== 3S CRAFTING & STORAGE ==
+  Craft                               open the Crafting panel (build timers, tokens, souls, skills)
+  Toggle cbuilt                       alert when a build finishes (also: cready, cwell, crank, csound)
+  Satchel                             read stashlist, combine fragments/essences up, stash the results
+  Consecrate [<pct>|off]              angels: show/set the Essence % that auto-fires consecrate
+
+== BLADESINGERS ==
+  Track <skill>                       GXP still needed to raise it; costs refresh from 'skills'
+  Toggle blur                         auto-fire the kickoff blur before a reset wastes charges
+  Autoregen <item>                    3k guild macro: prepare, then inscribe the runes (Autoregen off stops)
+
+== NECROMANCERS ==
+  Track <name> [low]                  watch a power/reagent count; dim-red below <low>
+  Reagents [n]                        'gs' then buy each reagent up to n (default 999)
+  Toggle necroguard                   auto con/protection/veil
+
+== SHAMANS (3s) ==
+  Wilds                               where you are in the wilds (type shmap if unknown)
+  Wilds gather [terrain]              walk to the nearest cell not gathered in 3h, gather, repeat
+  Wilds stop                          stop gathering
+  Wilds reset                         forget gather cooldowns so the next sweep covers every cell
+  Find <text>                         walk every room of this area (or the wilds) until a mob/item name contains <text> (Toggle flat: no up/down)
+  Find resume                         keep searching for the same text, skipping searched cells
+  Find off                            stop (pauses in fights unless Toggle ignorecombat)
+  Battle <target>                     Warfields: hunt the field, attacking only mobs named <target> (e.g. confederate)
+  Battle off                          stop (also stops itself when the battle is over)
+  Highlight <text> <color>            color <text> wherever it shows (last word = color, e.g. Highlight Up for bids hiblue)
+  Highlight <text> off                remove it;  Highlight  lists them
+  Track <skill>                       category GXP still needed; costs refresh from shskills
+
+== VIKINGS (3s) ==
+  #viking                             open the Viking status window
+  #vmarks                             list guild-map coordinate landmarks (Go <name> walks there)
+  Vskills                             read vskills to refresh the Skills tab's pools and costs
+  Track <skill>                       pool GXP and daler still needed; costs refresh from Vskills
+  Pouchtrim                           discard all but one of every T1/T2 mushroom in vpouch
+  Missionlist                         recommend missions for the most net daler within stock + quota
+  Missionlist top5                    best five, ignoring the quota
+  VNlist [metric]                     recommend newbie errands by daler (default) or a good
+  VNlist top5                         best five, ignoring the quota
+  VNlist clear                        wipe the Newbie Errands section from the info pane
+  VN <id> <start> <dest>              run a newbie fetch errand end to end
+  Herds                               buy every tagged livestock row across all 13 lineages
+  #vperf                              toggle the Viking feed perf trace
+
+== SCRIPT HOOKS (katmud_scripts.py, #reload to refresh) ==
+  on_connect(client)                  after connecting
+  on_line(client, clean)              every output line
+  on_command(client, cmd)             every command you send
+  on_mip(client, tag, data)           every MIP packet
+  on_vitals(client, v)                every vitals update
+  on_tick(client)                     every timer tick
 """
 
 

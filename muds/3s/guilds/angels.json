@@ -1,6 +1,6 @@
 {
   "_comment": [
-    "Angels guild layer for 3s. Essence (gp1) and Possession Health (gp2) come off the DEFAULT hpbar prompt 'H: hp/max[d]|php/phpmax[d] E: ess/max[d]...' via katmud_lib/angel.py - GMCP sends neither and MIP/FFF is gone mud-side (2026-09-15). Both maxima are stated by the prompt, not self-calibrated; possession is 0/0 when corporeal. A custom hpbar gets no bars. Cascade rule REPLACE (character file wins).",
+    "Angels guild layer for 3s. Essence (gp1) and Possession Health (gp2): current values from GMCP Guild.Info `essence`/`body_hp` in and out of combat (since 2026-12-14); maxima only from the DEFAULT hpbar prompt 'H: hp/max[d]|php/phpmax[d] E: ess/max[d]...' via katmud_lib/angel.py, which also sets current each combat round. Both maxima are stated by the prompt, not self-calibrated; possession is 0/0 when corporeal. A custom hpbar gets no bars. Cascade rule REPLACE (character file wins).",
     "Pool labels CONFIRMED by matching score's Gp1/Gp2 to the named gscore readout on 2026-06-15.",
     "Consecration = GMCP Guild.State 'spec' (equals the prompt's C:), max 100. A RESERVOIR, not a timer: fills to 100 while unused, drains while consecrating, refills after 'cease'. Do not add a reset learner.",
     "Attack: 'kill first' - self-targets ONE mob (the first), so Hunt fights one at a time. Alt 'kill all' attacks every mob in the room at once (they all aggro you - riskier for solo hunting). Angels can self-target, unlike most 3s guilds which need an explicit target."
@@ -69,6 +69,16 @@
   "mip_required": [],
   "map_patches": [],
   "settings": {
-    "autoattack_command": "kill first"
+    "autoattack_command": "kill first",
+    "_post_kill_resume_note": "After a kill every bot engine (Bot/Hunt/Fence/Run) holds until hp, sp and Essence (gp1) are within post_kill_resume_vitals_margin of max, or the timeout. Essence current comes from GMCP Guild.Info every round; its max from the prompt. ~12/round regen, so 0 to 710 is ~60 rounds - hence 180s, not the 90s default.",
+    "post_kill_resume_vitals": [
+      "hp",
+      "sp",
+      "gp1"
+    ],
+    "post_kill_resume_timeout": 180,
+    "_consecrate_note": "Auto Consecration (client.py _angel_consecrate_tick): `consecrate` ONCE when Essence < consecrate_essence_below_pct AND Consecration > consecrate_min_consecration; re-arms only after Essence climbs back over the line. While the wellspring is up (GMCP Guild.State specroom != None), `cease` once HP, Essence and Possession are full (SP is not on the hpbar, so it is not checked). Every bot also ceases, and waits for specroom None, before resuming after a kill. Set consecrate_essence_below_pct to 0 to turn the auto consecrate off.",
+    "consecrate_essence_below_pct": 30,
+    "consecrate_min_consecration": 95
   }
 }

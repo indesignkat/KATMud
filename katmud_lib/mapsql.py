@@ -596,6 +596,16 @@ class MapDB:
     def mob_count(self):
         return self.conn.execute("SELECT COUNT(*) FROM mobs").fetchone()[0]
 
+    def scanned_mobs(self, area_name=None):
+        """Full saved scans for one area (any case), or every mob when
+        area_name is None, by name. For `Scan`."""
+        if area_name is None:
+            return self.conn.execute(
+                "SELECT * FROM mobs ORDER BY name COLLATE NOCASE").fetchall()
+        return self.conn.execute(
+            "SELECT * FROM mobs WHERE area_name=? COLLATE NOCASE "
+            "ORDER BY name COLLATE NOCASE", (area_name,)).fetchall()
+
     def mobs_by_name(self, name_like):
         return self.conn.execute(
             "SELECT * FROM mobs WHERE name LIKE ? ORDER BY area_name, name",
@@ -641,6 +651,15 @@ class MapDB:
             (from_vnum, direction))
         self.conn.commit()
         return cur.rowcount > 0
+
+    def delete_room(self, vnum):
+        """Take a room off the map: the row and every exit from or to it.
+        Mobs and landmarks are left alone."""
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM exits WHERE from_vnum=? OR to_vnum=?",
+                (vnum, vnum))
+            self.conn.execute("DELETE FROM rooms WHERE vnum=?", (vnum,))
 
     def dupe_target_exits(self, area_id):
         """Rooms in an area with two+ charted exits leading to the SAME room

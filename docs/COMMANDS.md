@@ -256,12 +256,13 @@ Any layer can add more.
 
 ## Mob database
 
-Auto-filled from `vscan1` reports, keyed by mob name plus the area of the
+Auto-filled from `vscan1` (a VAF power) reports, keyed by mob name plus the area of the
 current room. Any character can read it.
 
 | Command | What it does |
 |---|---|
-| `Scan <name>` / `#mob <name>` | Search mobs by name; prints area, race, class, and aggression for up to 25 matches. |
+| `Scan <word>` / `#mob <word>` | Show the full saved scan of the mob(s) in your room, matched by the GMCP room list. `<word>` narrows only when it is the mob's race or a word of its name; any other word (an alias the client can't see) shows every scanned mob here. Nothing scanned here: says so and lists the area's scanned mobs. |
+| `Scan area` | List the mobs scanned in your current area (race, class, aggression). |
 | `Scan` / `#mobs` | Report the total mob count. |
 | `#kills [name]` | Every kill is recorded as one line in `logs/kills.tsv` (opens in a spreadsheet): time, character, mob, who got the kill, rounds, XP, the crafting token and soul it paid, the mob's class if the mob database knows it, area and room. Shared by all your characters. |
 | `#kills` | This character's kill statistics: total kills, combat rounds, XP gained and per kill, tokens and souls collected, the top 3 kills by XP and the last 10 kills. |
@@ -281,7 +282,7 @@ current room. Any character can read it.
 | `#var <name>` | Show one variable. |
 | `#var` | List all variables. |
 | `#mipraw` | Toggle raw MIP packet display. Turning it **off** writes the captured packets to `logs/mip_<timestamp>.log`. |
-| `#log [file]` | Toggle logging of **everything** — text, MIP, local client lines, and rating replies. Defaults to the session log for this character. |
+| `#log [file]` | Toggle logging of **everything** — text, MIP, local client lines, and rating replies. Defaults to a new file per run, `logs/<character>-YYYYMMDD-HHMMSS.log`, named for when logging started. |
 
 ## Input forms
 
@@ -302,6 +303,11 @@ walk in progress.
 
 **Alias arguments.** `%1`–`%9` are positional; `%*` is everything after
 the alias name. Aliases expand recursively, capped at 10 levels.
+
+**Timed steps.** `#wait <seconds>` inside a line or alias body sends
+the rest of the line after that delay, e.g.
+`uc %1;#wait 0.1;stat %1;#wait 0.1;dest %1` (the 3s wizard guild's
+`testmob`).
 
 **Keys and menus.** Numpad keys are bound to movement by default (both
 NumLock variants): 8/2/4/6 = n/s/w/e, 7/9/1/3 = nw/ne/sw/se, `-`/`+` =

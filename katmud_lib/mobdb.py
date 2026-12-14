@@ -1,6 +1,6 @@
 """katmud_lib.mobdb - parse a `vscan1` report into a mob record.
 
-vscan1 (a Bladesinger power on Din) prints a boxed report per mob:
+vscan1 (a VAF power; Din bought it on 3s) prints a boxed report per mob:
 
     [[                                                             ]]
     [[              A Giant Glazed Chocolate Cake Donut            ]]
@@ -128,3 +128,68 @@ def parse_vscan(lines):
         return None                              # not a mob box
     data["name"] = name
     return data
+
+
+# vscan1's box cuts a title at ~57 characters (the longest saved is 57), so
+# only a name this long can be a cut-down version of the GMCP room name.
+_TRUNC_MIN = 50
+
+
+def name_matches(scanned, room_name):
+    """A saved vscan1 name vs a GMCP Room.Contents name: equal ignoring
+    case, or a box-truncated long name that starts the room name."""
+    a, b = scanned.strip().lower(), room_name.strip().lower()
+    return a == b or (len(a) >= _TRUNC_MIN and b.startswith(a))
+
+
+def room_scans(rows, room_names, word):
+    """The saved scans (`rows`) of mobs in the room (`room_names`). GMCP
+    never sends a mob's id aliases, so `word` only narrows when it is the
+    saved race or a word of the name; otherwise every scanned mob in the
+    room is returned (the word was probably an alias we can't see)."""
+    in_room = [r for r in rows
+               if any(name_matches(r["name"], n) for n in room_names)]
+    w = word.strip().lower()
+    hits = [r for r in in_room
+            if (r["race"] or "").lower() == w
+            or w in re.findall(r"[\w'-]+", r["name"].lower())]
+    return hits or in_room
+
+
+def format_scan(r):
+    """A saved scan as display lines (None -> '?')."""
+    def v(key, suffix=""):
+        x = r[key]
+        if x is None:
+            return "?"
+        if isinstance(x, int) and key == "class":
+            return f"{x:,}"
+        return f"{x}{suffix}"
+
+    def yn(key):
+        return "?" if r[key] is None else ("yes" if r[key] else "no")
+
+    dmg = list(_DMG)
+    head = "".join(f"{d[:4].title():>6}" for d in dmg)
+    off = "".join(f"{v('off_' + d):>6}" for d in dmg)
+    dfn = "".join(f"{v('def_' + d):>6}" for d in dmg)
+    if r["special_chance"] is None and r["special_damage"] is None:
+        spec = "none"
+    else:
+        spec = (f"{v('special_chance', '%')} {v('special_damage')}"
+                f"  WC {v('special_wc')}")
+    return [
+        f"{r['name']}  @ {r['area_name'] or '?'}",
+        f"  Race {v('race')}   Align {v('alignment')}   Class {v('class')}",
+        f"          {head}",
+        f"  Offense {off}",
+        f"  Defense {dfn}",
+        f"  Attack pattern {v('attack_pattern')}   Penetration "
+        f"{v('penetration', '%')}   Custom attacks {yn('custom_attacks')}",
+        f"  Specials {spec}",
+        f"  Lives {v('lives')}   Dodge {v('dodge', '%')}   Defense "
+        f"{v('defense', '%')}   Regen {v('regeneration')}",
+        f"  Hunts {yn('hunts')}  Aggressive {yn('aggressive')}  Switches "
+        f"{yn('switches')}  Moves {yn('moves')}  Peaceable {yn('peaceable')}",
+        f"  scanned by {r['scanned_by'] or '?'}, last {r['last_seen'] or '?'}",
+    ]

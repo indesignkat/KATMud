@@ -81,6 +81,20 @@ def _psdebug(client, msg):
 
 
 def on_command(client, cmd):
+    word = cmd.strip().lower()
+    if word == "floorsweep":
+        _sweep_start(client)
+        return False
+    if word == "floorsweep off":
+        _sweep_stop(client, "stopped")
+        return False
+    if word == "wildsgrab":
+        _grab_start(client)
+        return False
+    if word == "wildsgrab off":
+        client._wilds_stop(None)
+        _grab_stop(client, "stopped")
+        return False
     if _sf2_command(client, cmd):
         return False                      # ours - never send it to the mud
     # Manual psummon also marks the portal open (optimistically; the
@@ -820,7 +834,176 @@ def _sf2_tick(client):
         return
 
 
+# ------------------------------------------------------- floor sweep
+#
+# Sprint every charted room on the current floor (same area, no up/down
+# exits) and stop the moment GMCP Room.Contents lists an item whose name
+# contains SWEEP_ITEM. One move per Room.Contents packet: no look, no
+# scan delay. Contents is sent once per room, right after Room.Info, so
+# when the item shows up we are still standing in that room.
+#
+#   floorsweep        start from the room you are in
+#   floorsweep off    stop
+
+SWEEP_ITEM = "centipedal helm of thought"
+SWEEP_STEP_MS = 0       # pause after each room before the next move
+SWEEP_STALL_S = 5.0     # no new room this long -> resend (failed move)
+
+_sweep = {"on": False, "adj": {}, "left": set(), "vnum": None, "sent": 0.0}
+
+
+def _sweep_stop(client, msg, color="#aa88cc"):
+    _sweep.update(on=False, adj={}, left=set())
+    client.write_local(f"[floorsweep: {msg}]", color)
+
+
+def _sweep_start(client):
+    db, start = client.mapdb, client.room_vnum
+    if db is None or start is None:
+        client.write_local("[floorsweep: no map or not located]", "#ff5555")
+        return
+    room = db.get_room(start)
+    if room is None:
+        client.write_local(f"[floorsweep: {start} not charted]", "#ff5555")
+        return
+    adj = {}
+    for e in db.conn.execute(
+            "SELECT e.* FROM exits e JOIN rooms a ON a.vnum=e.from_vnum "
+            "JOIN rooms b ON b.vnum=e.to_vnum WHERE a.area_id=? "
+            "AND b.area_id=? AND e.wait_seconds=0",
+            (room["area_id"], room["area_id"])):
+        d = e["direction"].lower()
+        if d.startswith("u") or d.startswith("d"):
+            continue                      # u, d, up..., down...
+        adj.setdefault(e["from_vnum"], []).append(e)
+    seen, todo = {start}, [start]         # the floor = what we can reach
+    while todo:
+        for e in adj.get(todo.pop(), []):
+            if e["to_vnum"] not in seen:
+                seen.add(e["to_vnum"])
+                todo.append(e["to_vnum"])
+    _sweep.update(on=True, adj=adj, left=seen, vnum=start)
+    client.write_local(f"[floorsweep: {len(seen)} rooms, looking for "
+                       f"'{SWEEP_ITEM}']", "#aa88cc")
+    _sweep["left"].discard(start)
+    _sweep_next(client)
+
+
+def _sweep_next(client):
+    """Walk one step toward the nearest unvisited room (BFS)."""
+    if not _sweep["on"]:
+        return
+    cur = _sweep["vnum"]
+    prev, todo, goal = {cur: None}, [cur], None
+    while todo and goal is None:
+        nxt = []
+        for u in todo:
+            for e in _sweep["adj"].get(u, []):
+                v = e["to_vnum"]
+                if v in prev:
+                    continue
+                prev[v] = (u, e)
+                if v in _sweep["left"]:
+                    goal = v
+                    break
+                nxt.append(v)
+            if goal is not None:
+                break
+        todo = nxt
+    if goal is None:
+        n = len(_sweep["left"])
+        _sweep_stop(client, "floor done, item not found" +
+                    (f" ({n} rooms unreachable)" if n else ""), "#ffaa55")
+        return
+    while prev[goal][0] != cur:           # back up to the first step
+        goal = prev[goal][0]
+    for c in client._edge_cmds(prev[goal][1]):
+        client.send_line(c)
+    _sweep["sent"] = time.time()
+
+
+# ------------------------------------------------------- wilds grab
+#
+# Walk every walkable cell of the Shaman Wilds once and `get all` in each.
+# Rides the client's Wilds walker: each move waits only for its own room
+# line (that is how the position is tracked) - no added pause, no look.
+# Needs a known position: type shmap first if Wilds says it is unknown.
+#
+#   wildsgrab        start from where you stand
+#   wildsgrab off    stop (Wilds stop / #stop / Esc also halt the walk)
+
+from katmud_lib import wilds as _wilds
+
+_grab = {"on": False, "left": set()}
+
+
+def _grab_stop(client, msg, color="#aa88cc"):
+    _grab.update(on=False, left=set())
+    client.write_local(f"[wildsgrab: {msg}]", color)
+
+
+def _grab_start(client):
+    grid, pos = client._wilds_grid(), client._wilds_pos
+    if not client._wilds_on or not grid or pos is None:
+        client.write_local("[wildsgrab: need to be in the Shaman Wilds with "
+                           "a known position - type shmap]", "#ff5555")
+        return
+    client._wilds_stop(None)
+    left = {(x, y) for y, row in enumerate(grid)
+            for x, ch in enumerate(row) if ch not in ("=", "H")}
+    _grab.update(on=True, left=left)
+    client.write_local(f"[wildsgrab: {len(left)} cells]", "#aa88cc")
+    _grab_here(client)
+
+
+def _grab_here(client):
+    """Standing on a cell: get all, then head for the nearest unswept one."""
+    if not _grab["on"]:
+        return
+    pos = client._wilds_pos
+    if pos is None:
+        _grab_stop(client, "position lost - type shmap, then wildsgrab",
+                   "#ff5555")
+        return
+    if pos in _grab["left"]:
+        _grab["left"].discard(pos)
+        client.send_line("get all")
+    hit = _wilds.nearest(client._wilds_grid(), pos,
+                         lambda c: c in _grab["left"])
+    if hit is None:
+        n = len(_grab["left"])
+        _grab_stop(client, "done" + (f" ({n} cells unreachable)" if n else ""),
+                   "#55ff55")
+        return
+    client._wilds_route = hit[1]
+    client._wilds_done = lambda: _grab_here(client)
+    client._wilds_next()
+
+
+def on_gmcp(client, pkg, data):
+    if not _sweep["on"] or not isinstance(data, dict):
+        return
+    if pkg == "Room.Info" and isinstance(data.get("num"), int):
+        _sweep["vnum"] = data["num"]
+        _sweep["left"].discard(data["num"])
+    elif pkg == "Room.Contents":
+        for it in data.get("items") or []:
+            if it.get("type") == "item" and \
+                    SWEEP_ITEM in str(it.get("name", "")).lower():
+                _sweep_stop(client, f"FOUND '{it.get('name')}' in room "
+                            f"{_sweep['vnum']} - you are standing in it",
+                            "#55ff55")
+                return
+        client.root.after(SWEEP_STEP_MS, lambda: _sweep_next(client))
+
+
+def _sweep_tick(client):
+    if _sweep["on"] and time.time() - _sweep["sent"] > SWEEP_STALL_S:
+        _sweep_next(client)
+
+
 def on_tick(client):
+    _sweep_tick(client)
     _sf2_tick(client)
     name = str(client.vars.get("bot", "") or "").strip().lower()
     if name in ("", "0", "off"):

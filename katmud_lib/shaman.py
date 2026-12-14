@@ -13,8 +13,10 @@ Source: logs/gmcp_20261205_060404.log + a 2026-12-05 session log (glvl 1).
                        regions, so it is read as a full snapshot: a packet
                        without here_discord means none here.
 
-The hp bar ('H:.. | Vis:.. Vis-Major:..') does NOT print on its own in
-combat, so it is not read.
+The shsethp bar prints after every combat round and also states Vis
+Maior and both maxes. parse_bar reads the
+default form ('Vis:58/58  Vis-Major:29/29') and the short tokens
+('V[699/728] VM[364/364]'); a custom bar using other labels is not read.
 
 Fervor builds while pressing an attack and fades after (help: combat/claws).
 claw_depth is never zeroed when a fight ends (its last packet can be 1), so
@@ -33,6 +35,23 @@ def parse_state(data):
         v = data.get(src)
         if isinstance(v, int) and not isinstance(v, bool):
             out[dst] = v
+    return out
+
+
+_BAR_VIS = re.compile(r"(?<![A-Za-z])(?:Vis:|V\[)\s*(\d+)/(\d+)")
+_BAR_VISM = re.compile(r"(?<![A-Za-z])(?:Vis-Major:|VM\[)\s*(\d+)/(\d+)")
+
+
+def parse_bar(clean):
+    """shsethp bar line -> {gp1, gp1max, gp2, gp2max}, only what it shows.
+    Needs the Vis Maior part, so a stray 'V[..]' elsewhere isn't read."""
+    m = _BAR_VISM.search(clean)
+    if not m:
+        return {}
+    out = {"gp2": int(m.group(1)), "gp2max": int(m.group(2))}
+    v = _BAR_VIS.search(clean)
+    if v:
+        out.update(gp1=int(v.group(1)), gp1max=int(v.group(2)))
     return out
 
 

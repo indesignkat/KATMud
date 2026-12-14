@@ -37,6 +37,10 @@
     {
       "pattern": "an angelic temptress standing before you.",
       "command": "say hi"
+    },
+    {
+      "pattern": "Din smacks you upside the head!",
+      "command": "unwrap;salute;bury"
     }
   ],
   "gags": [
