@@ -48,7 +48,7 @@ import sqlite3
 # v5: idx_exits_to index - pathfinding's reverse-edge lookup (_usable_edges'
 #     WHERE to_vnum=?) was a full-table SCAN per expanded node, ~200ms per
 #     find_path/paths_from on a 4k-exit map, growing with the map.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS areas (
@@ -117,7 +117,30 @@ CREATE TABLE IF NOT EXISTS mobs (
     first_seen     TEXT,
     last_seen      TEXT,
     scanned_by     TEXT,
+    vnum           INTEGER,
     UNIQUE (name, area_name)
+);
+
+-- Spawn memory: one row per (room, mob), fed by every Room.Contents entry
+-- snapshot and by Room.Death. Rules (decided 2026-12-14):
+--  * it only ADDS spawn rooms - other players clear rooms before we get
+--    there, so an empty visit proves nothing and never counts against one;
+--  * a room is a spawn for a mob once that mob was seen there, then gone
+--    (we killed it, or a later visit found it missing), then seen again -
+--    `respawns` >= 1. A hunter dragged in and killed, or left standing in
+--    the same room, never does that. Wanderers with a small range may.
+-- `name` is lowercase (Room.Death's casing differs); `display` as sent.
+CREATE TABLE IF NOT EXISTS spawn_obs (
+    vnum       INTEGER NOT NULL,
+    name       TEXT    NOT NULL,
+    display    TEXT    NOT NULL,
+    state      TEXT    NOT NULL,          -- 'present' | 'gone'
+    respawns   INTEGER NOT NULL DEFAULT 0,
+    max_count  INTEGER NOT NULL DEFAULT 0,
+    first_seen REAL,
+    last_seen  REAL,
+    last_gone  REAL,
+    PRIMARY KEY (vnum, name)
 );
 
 CREATE INDEX IF NOT EXISTS idx_exits_to ON exits(to_vnum);
@@ -213,6 +236,13 @@ class MapDB:
                 "UPDATE landmarks SET scope='mud', scope_owner=NULL")
         # v5 adds idx_exits_to only - CREATE INDEX IF NOT EXISTS in SCHEMA
         # already created it on this open; just stamp the version below.
+        if ver and ver < 6:
+            # v6: the room a mob was last scanned in, and the spawn_obs
+            # table (created by SCHEMA above).
+            cols = {r["name"] for r in
+                    self.conn.execute("PRAGMA table_info(mobs)")}
+            if "vnum" not in cols:
+                self.conn.execute("ALTER TABLE mobs ADD COLUMN vnum INTEGER")
         if ver != SCHEMA_VERSION:
             self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -534,7 +564,8 @@ class MapDB:
         return area_id, len(found)
 
     # ----------------------------------------------------- mobs (v3)
-    def upsert_mob(self, mob, area_id, area_name, scanned_by, now):
+    def upsert_mob(self, mob, area_id, area_name, scanned_by, now,
+                   vnum=None):
         """Insert a vscan'd mob, or refresh an existing one. Identity is
         (name, area_name) - area names are unique, so area
         implies coder, and class/stats vary so they aren't part of identity.
@@ -547,9 +578,9 @@ class MapDB:
             (mob.get("name", ""), area_name or "")).fetchone()
         if row is None:
             allcols = ["name", "area_id", "area_name"] + cols + \
-                ["first_seen", "last_seen", "scanned_by"]
+                ["first_seen", "last_seen", "scanned_by", "vnum"]
             allvals = [mob.get("name", ""), area_id, area_name or ""] + \
-                vals + [now, now, scanned_by]
+                vals + [now, now, scanned_by, vnum]
             ph = ",".join("?" * len(allcols))
             self.conn.execute(
                 f"INSERT INTO mobs ({','.join(allcols)}) VALUES ({ph})",
@@ -557,12 +588,56 @@ class MapDB:
             self.conn.commit()
             return True
         sets = ["area_id=?"] + [f"{c}=?" for c in cols] + ["last_seen=?",
-                                                           "scanned_by=?"]
-        params = [area_id] + vals + [now, scanned_by, row["mob_id"]]
+                                                           "scanned_by=?",
+                                                           "vnum=?"]
+        params = [area_id] + vals + [now, scanned_by, vnum, row["mob_id"]]
         self.conn.execute(
             f"UPDATE mobs SET {','.join(sets)} WHERE mob_id=?", params)
         self.conn.commit()
         return False
+
+    def spawn_observe(self, vnum, mobs, when):
+        """One full Room.Contents entry snapshot of room `vnum`: `mobs` is
+        {lowercase name: (display name, count)} of every monster in it.
+        Seen-after-gone counts a respawn; a known mob missing goes 'gone'.
+        A truncated/paged list must not be passed - its absences lie."""
+        known = {r["name"]: r["state"] for r in self.conn.execute(
+            "SELECT name, state FROM spawn_obs WHERE vnum=?", (vnum,))}
+        for low, (display, count) in mobs.items():
+            if low not in known:
+                self.conn.execute(
+                    "INSERT INTO spawn_obs (vnum, name, display, state, "
+                    "respawns, max_count, first_seen, last_seen) "
+                    "VALUES (?,?,?,'present',0,?,?,?)",
+                    (vnum, low, display, count, when, when))
+            else:
+                self.conn.execute(
+                    "UPDATE spawn_obs SET display=?, state='present', "
+                    "respawns=respawns+(state='gone'), "
+                    "max_count=MAX(max_count,?), last_seen=? "
+                    "WHERE vnum=? AND name=?",
+                    (display, count, when, vnum, low))
+        for low, state in known.items():
+            if low not in mobs and state == "present":
+                self.spawn_gone(vnum, low, when, commit=False)
+        self.conn.commit()
+
+    def spawn_gone(self, vnum, name, when, commit=True):
+        """The last `name` in room `vnum` died (Room.Death) or was missing."""
+        self.conn.execute(
+            "UPDATE spawn_obs SET state='gone', last_gone=? "
+            "WHERE vnum=? AND name=? AND state='present'",
+            (when, vnum, name.lower()))
+        if commit:
+            self.conn.commit()
+
+    def spawn_rooms(self, area_id):
+        """(vnum, display) of every proven spawn (respawns >= 1) in an
+        area's charted rooms."""
+        return self.conn.execute(
+            "SELECT s.vnum, s.display FROM spawn_obs s "
+            "JOIN rooms r ON r.vnum = s.vnum "
+            "WHERE r.area_id=? AND s.respawns >= 1", (area_id,)).fetchall()
 
     def get_mob(self, name, area_name):
         return self.conn.execute(

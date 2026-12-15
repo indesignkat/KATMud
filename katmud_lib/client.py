@@ -21,6 +21,7 @@ import os
 import queue
 import random
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -355,6 +356,8 @@ class MudClient:
         self._gmcp_room_mob_names = {}  # lowername -> original spelling
         self._gmcp_room_seen = False    # a Contents packet arrived here
         self._gmcp_room_player = False  # Contents listed a non-party player
+        self._gmcp_room_num = None      # Room.Info num awaiting its Contents
+        self._gmcp_here = None          # last Room.Info num (Room.Death's room)
         self._last_kill_name = ""       # for _is_post_mortem
         self._last_kill_at = 0.0
         # Combat: baseline per-fight routine (start list/if list), see
@@ -791,6 +794,10 @@ class MudClient:
         # bias _bot_pick_move toward mobs and away from known-empty dead
         # ends. ---
         self._bot_minimap = {}          # direction -> _MMCell
+        # --- Hunt-only: spawn memory routing (see _hunt_spawn_step) ---
+        self._hunt_spawn_done = set()   # spawn rooms already visited this run
+        self._hunt_spawn_goal = None    # vnum being walked to, for the message
+        self._hunt_spawn_routing = False  # last pick was a step toward one
         self._mm_pending = []           # [(col, char, spans), ...] lone "-X-"
                                         # rows seen before the @ row, oldest
                                         # first, capped at 2 (N2 then N1)
@@ -5251,6 +5258,9 @@ class MudClient:
         self._hunt_attacked = False
         self._hunt_whiffs = 0
         self._hunt_kw = None
+        self._hunt_spawn_done = set()
+        self._hunt_spawn_goal = None
+        self._hunt_spawn_routing = False
         self._hunt_lines = []
         self._bot_waiting_room = False
         self._bot_room_ready = False
@@ -5404,7 +5414,8 @@ class MudClient:
         # recording a reverse trail - that's what made the now-removed Run
         # engine's version of this fragile. `Battle` has no cap: the battle
         # ends itself (the battle-over trigger stops it).
-        if self._bot_mode == "hunt" and not self._bot_battle:
+        if self._bot_mode == "hunt" and not self._bot_battle \
+                and not self._hunt_spawn_routing:
             self._bot_no_combat_rooms += 1
             limit = (self.wander_clear_limit if self._bot_mapless
                      else self.hunt_clear_limit)
@@ -5929,8 +5940,28 @@ class MudClient:
     def _bot_pick_move(self):
         """A random charted exit whose destination is in the hunt area,
         preferring not to immediately backtrack. Skips timed (wait>0) and
-        unmapped (to_vnum NULL) exits."""
+        unmapped (to_vnum NULL) exits. Hunt first walks to the nearest
+        known spawn room it has not visited this run (_hunt_spawn_step)."""
         v = self._sql_cur_vnum
+        cands = self._bot_move_cands(v)
+        if not cands:
+            return None
+        self._hunt_spawn_routing = False
+        if self._bot_mode == "hunt":
+            step = self._hunt_spawn_step(v, cands)
+            if step is not None:
+                self._hunt_spawn_routing = True
+                return step
+        forward = [e for e in cands if e["to_vnum"] != self._bot_prev_vnum]
+        pool = forward or cands
+        if self._bot_mode != "hunt" or not self._bot_minimap:
+            return random.choice(pool)
+        weights = [self._mm_move_weight(e["direction"]) for e in pool]
+        return random.choices(pool, weights=weights)[0]
+
+    def _bot_move_cands(self, v):
+        """The exits of room `v` the bot may take: charted, untimed, into
+        the hunt area, and the flat/Fence limits."""
         cands = []
         for e in self.mapdb.iter_exits(v):
             to = e["to_vnum"]
@@ -5952,14 +5983,51 @@ class MudClient:
         if self._bot_fence_vnum and v == self._bot_fence_vnum:
             # `Fence <dir>`: the one exit of this room we never take.
             cands = [e for e in cands if e["direction"] != self._bot_fence_dir]
-        if not cands:
+        return cands
+
+    def _hunt_spawn_step(self, v, cands):
+        """First exit toward the nearest proven spawn room (spawn_obs
+        respawns >= 1) of a mob Hunt wants, that this run has not visited
+        yet - over the same exits Hunt may take, so the walk never leaves
+        the area or breaks flat/Fence. None: no such room is reachable,
+        and the caller falls back to the usual pick."""
+        self._hunt_spawn_done.add(v)
+        db = self._spawn_db()
+        if db is None:
             return None
-        forward = [e for e in cands if e["to_vnum"] != self._bot_prev_vnum]
-        pool = forward or cands
-        if self._bot_mode != "hunt" or not self._bot_minimap:
-            return random.choice(pool)
-        weights = [self._mm_move_weight(e["direction"]) for e in pool]
-        return random.choices(pool, weights=weights)[0]
+        try:
+            rows = db.spawn_rooms(self._bot_area_id)
+        except sqlite3.Error:
+            return None
+        goals = {}
+        for r in rows:
+            if r["vnum"] not in self._hunt_spawn_done \
+                    and self._bot_wants(r["display"]):
+                goals.setdefault(r["vnum"], r["display"])
+        if not goals:
+            return None
+        first, dist, queue = {}, {v: 0}, deque()
+        for e in cands:
+            if e["to_vnum"] not in dist:
+                first[e["to_vnum"]] = e
+                dist[e["to_vnum"]] = 1
+                queue.append(e["to_vnum"])
+        while queue:
+            u = queue.popleft()
+            if u in goals:
+                if self._hunt_spawn_goal != u:
+                    self._hunt_spawn_goal = u
+                    self.write_local(
+                        f"[hunt] heading for known spawn [{u}] "
+                        f"({goals[u]}) - {dist[u]} step(s).", "#6699cc")
+                return first[u]
+            for e in self._bot_move_cands(u):
+                w = e["to_vnum"]
+                if w not in dist:
+                    dist[w] = dist[u] + 1
+                    first[w] = first[u]
+                    queue.append(w)
+        return None
 
     # mob cell (near or far - same weight, no distance tiering): walk toward
     # it. player cell: Hunt already eats a wasted step skipping a non-party
@@ -10235,6 +10303,9 @@ class MudClient:
         """
         if not isinstance(data, dict):
             return
+        n = data.get("num")
+        self._gmcp_room_num = n if isinstance(n, int) and n > 0 else None
+        self._gmcp_here = self._gmcp_room_num
         wiz = self._wizmap()
         if wiz is not None and wiz.on_room_info(self, data) is True:
             return                      # num 0: waits for the path line
@@ -10402,6 +10473,9 @@ class MudClient:
         self._gmcp_room_monsters = {}
         self._gmcp_room_mob_names = {}
         self._gmcp_room_player = False
+        # Taken once: a Contents with no Room.Info before it (a refused
+        # step on the 6th plane) must not count as another visit.
+        spawn_vnum, self._gmcp_room_num = self._gmcp_room_num, None
         # counts every Contents frame, so a Room.Refresh answer is visible
         self._gmcp_contents_seq = getattr(self, "_gmcp_contents_seq", 0) + 1
         self._gmcp_room_partial = False
@@ -10445,6 +10519,8 @@ class MudClient:
             elif it.get("type") == "player" and \
                     not self._line_is_party(str(it.get("name"))):
                 self._gmcp_room_player = True
+        if spawn_vnum is not None and not self._gmcp_room_partial:
+            self._spawn_observe(spawn_vnum)
         self._wilds_find_contents(items)
         # THE ROOM HAS LANDED. 3s sends no telnet GA, so `prompt` events
         # (protocol.py:412) never fire and _run_on_prompt never runs - which
@@ -10523,6 +10599,32 @@ class MudClient:
             self._gmcp_room_monsters[name] = n - 1
         else:
             self._gmcp_room_monsters.pop(name, None)
+            db = self._spawn_db()
+            if db is not None and self._gmcp_here is not None:
+                try:
+                    db.spawn_gone(self._gmcp_here, name, time.time())
+                except sqlite3.Error:
+                    pass
+
+    def _spawn_db(self):
+        return self.mapdb if self.map_backend == "sqlite" else None
+
+    def _spawn_observe(self, vnum):
+        """Record this room's entry snapshot in spawn memory (mapsql
+        spawn_obs). Our own merc/thrall/undead and party are left out -
+        Room.Contents types them as monsters."""
+        db = self._spawn_db()
+        if db is None:
+            return
+        mobs = {}
+        for low, count in self._gmcp_room_monsters.items():
+            display = self._gmcp_room_mob_names.get(low, low)
+            if self._bot_name_hostile(display):
+                mobs[low] = (display, count)
+        try:
+            db.spawn_observe(vnum, mobs, time.time())
+        except sqlite3.Error:
+            pass
 
     def gmcp_guild_state(self, data):
         """Guild pools, and the blur/portal recharge at full precision.
@@ -15126,7 +15228,8 @@ class MudClient:
                 f"  {r['name']}"
                 + (f"  {r['race']}" if r["race"] else "")
                 + (f"  class {cls:,}" if isinstance(cls, int) else "")
-                + ("  aggr" if r["aggressive"] else ""))
+                + ("  aggr" if r["aggressive"] else "")
+                + (f"  [{r['vnum']}]" if r["vnum"] is not None else ""))
 
     # ---- Mob database (vscan1 capture, see mobdb.py) -------------------
     def vscan_scan_line(self, clean):
@@ -15169,7 +15272,7 @@ class MudClient:
             return
         added = self.mapdb.upsert_mob(
             mob, area_id, area_name, self.character,
-            time.strftime("%Y-%m-%d %H:%M:%S"))
+            time.strftime("%Y-%m-%d %H:%M:%S"), vnum=v)
         self.write_local(
             f"[mob {'added' if added else 'updated'}: {mob['name']} @ "
             f"{area_name}"
