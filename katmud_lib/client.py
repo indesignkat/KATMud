@@ -4563,6 +4563,10 @@ class MudClient:
         self._walk_step()
 
     def walk_to_room(self, rid):
+        """Minimap click on a room further than one step away."""
+        if self.map_backend == "sqlite":
+            self.sql_go(str(rid))       # tmap/locator are tin-only
+            return
         if not (self.tmap and self.locator and self.locator.located):
             return
         path, _used_avoid = self.tmap.path_any(self.locator.room_id,
