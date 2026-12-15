@@ -88,7 +88,7 @@
     "toang": ";2s6enes2e(read runes)nqn7e(path)2n2q2n(climb over logs)n(squeeze between poles)11n2ete",
     "angback": ";wz2w12s(squeeze between poles)4s2v2s2v2sl2wz2wzsl2wn2ws5w2np",
     "toaegis": ";ru3ede(path)10e10n4e8n6e(bridge)5e2sr",
-    "aegisback": ";x2n4w(bridge)7w8s4w10s10w(path)wuwwwdo",
+    "aegisback": ";w2n4w(bridge)7w8s4w10s10w(path)wuwwwdo",
     "topedes": ";d(in)4nwnwwsw3neenesed5seswsswss3wd2e3n2w3nenw6neeneendwwswswsswswwswsses3eseses6e3sedeeneneen3uw4ndwn3wn3wnd",
     "pedesback": ";uus3es3eseu4se3dswwswswwuw3n6wnwnwn3wnwnneneenenneneneeuswwsww6sesw4swswssees3e2n2e5n5s5wu3ennennenw5nuwnwswwssseneese4su",
     "torabbithole": ";15elev8ev9s4w2qd",
@@ -132,7 +132,9 @@
   ],
   "settings": {
     "map_backend": "sqlite",
-    "death_rooms": [2666]
+    "death_rooms": [
+      2666
+    ]
   },
   "keys": {
     "KP_0": "d",
@@ -141,11 +143,26 @@
   },
   "_guild_halls_note": "Toguild walks here: guild (lowercase, as in guilds/<name>.json) -> hall vnum.",
   "guild_halls": {
-    "sii": 2454, "druids": 8567, "knights": 931, "cyborgs": 964,
-    "fremen": 3830, "gentech": 48668, "changelings": 60496,
-    "vikings": 50943, "witches": 746, "warders": 4573,
-    "elementals": 360, "angels": 891, "jedi": 2410, "monks": 10446,
-    "necromancers": 56708, "bards": 2472, "bladesingers": 27707,
-    "juggernauts": 1875, "mages": 47471, "priests": 8853, "shamans": 60589
+    "sii": 2454,
+    "druids": 8567,
+    "knights": 931,
+    "cyborgs": 964,
+    "fremen": 3830,
+    "gentech": 48668,
+    "changelings": 60496,
+    "vikings": 50943,
+    "witches": 746,
+    "warders": 4573,
+    "elementals": 360,
+    "angels": 891,
+    "jedi": 2410,
+    "monks": 10446,
+    "necromancers": 56708,
+    "bards": 2472,
+    "bladesingers": 27707,
+    "juggernauts": 1875,
+    "mages": 47471,
+    "priests": 8853,
+    "shamans": 60589
   }
 }
