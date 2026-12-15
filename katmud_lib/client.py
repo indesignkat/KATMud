@@ -16841,7 +16841,8 @@ class MudClient:
     # ---- corpse (on-kill loot) handling --------------------------------
     def _our_kill(self, km):
         """Corpse fires on our own kill, or on 3s our merc's (its GMCP name,
-        else global settings merc_names). A kill pattern with no killer
+        else global settings merc_names), or a 3s viking's Hirdmadr's while
+        Corpse is in solo mode (#party off). A kill pattern with no killer
         group counts as ours."""
         if km.re.groups < 2:
             return True
@@ -16852,6 +16853,9 @@ class MudClient:
             return False
         merc = str((self.merc_state or {}).get("name") or "").lower()
         if merc and who == merc:
+            return True
+        if who == "hirdmadr" and str(self.guild).lower() == "vikings" \
+                and not self.party_on():
             return True
         return who in {str(n).lower()
                        for n in self.setting("merc_names", []) or []}
