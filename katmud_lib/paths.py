@@ -19,6 +19,7 @@ is defined exactly once.
 import json
 import os
 import re
+import time
 
 # katmud_lib/ sits directly under the install root.
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -218,7 +219,17 @@ def save_json(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    os.replace(tmp, path)
+    # Windows refuses the replace while any other process has `path` open
+    # (WinError 32 - another client polling reminders.json, the hub, a
+    # virus scan). Those holds last milliseconds, so wait them out.
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
 
 
 def update_json(path, mutate, default=None):
