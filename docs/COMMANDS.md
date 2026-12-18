@@ -23,7 +23,7 @@ sent straight to the MUD.
 `Go` `Landmark` `Mapfix` `Chart` `Maproom` `Maprerate` `Mapnote` `Mapoverland`
 `Maplink` `Mapunlink` `Mapcheck` `Mapwipe` `Toggle` `Toggles` `VN`
 `Track` `Untrack` `Bot` `Hunt` `Scan` `Gswap` `Run` `Reagents`
-`Explore` `Agent` `Reminder` `Reminders` `Corpse` `Vskills`
+`Explore` `Agent` `Reminder` `Reminders` `Corpse` `Panic` `Vskills`
 `Missionlist` `VNlist` `Chaossea` — plus any guild macro name.
 
 **Everything else is `#`-only.** `#stop`, `#map`, `#maploc`, `#dmg`,
@@ -211,6 +211,10 @@ character.
 | `Reminder clear <id>` | Cancel one (`del`/`delete`/`cancel`/`rm` also accepted). |
 | `Reminder clear` / `Reminder clear all` | Cancel all, expired ones included. |
 | `Reminder clear expired` | Drop the already-fired ones, leaving pending reminders alone. |
+| `Panic <vital> [<\|>]<n>[%] <cmd> [combat\|always]` | Send `<cmd>` every second a vital (`hp` `sp` `gp1` `gp2`) is past a threshold: `Panic hp 99% rejuvenate` (under 99% of max), `Panic sp 300 ritual` (under 300), `Panic gp1 >80% meditate` (over 80%). Several commands go in order, split by `/` (parentheses optional): `Panic gp2 <1000 unwrap/(salute corpse)/g`. Fires only in combat unless the line ends in `always`. Saved per character and guild. Blocked while deadman is tripped. Lowercase `panic` still goes to the mud. |
+| `Panic` | List the rules, plus a syntax example. |
+| `Panic remove <vital> [<threshold>]` | Remove that vital's rule; with several, the threshold picks one (`Panic remove hp 99%`). |
+| `Panic off` / `Panic <vital> off` | Clear all rules / that vital's rules. |
 | `Craft` | 3s: open the Crafting panel (also Tools > Crafting...). Build countdowns, items ready to collect, tokens, souls and skills update live. The production tick, universal tokens, legacy XP, essence and locked-skill requirements fill in when you type `cscore` / `cenchant`. Alerts are switched with `Toggle cbuilt` (building finished), `cready` (ready to collect), `cwell` (Soul Well full), `crank` (skill ranked up) and `csound` (sound on alerts, off by default). |
 
 **Note on `Corpse`:** separate multiple commands with `/`, **not** the

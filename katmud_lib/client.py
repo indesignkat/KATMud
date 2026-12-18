@@ -244,6 +244,74 @@ DEFAULT_VITALS = [
     {"label": "Enemy", "enemy": True, "color": "#aa3333", "width": 260},
 ]
 
+PANIC_VITALS = ("hp", "sp", "gp1", "gp2")
+_PANIC_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)(%?)$")
+
+
+def panic_label(rule):
+    """'hp <99%' - the vital and threshold, as typed to remove it."""
+    return "%s %s%g%s" % (rule["vital"], rule["op"], rule["value"],
+                          "%" if rule["pct"] else "")
+
+
+def panic_cmds(rule):
+    """'unwrap/(salute corpse)/g' -> ['unwrap', 'salute corpse', 'g']."""
+    out = []
+    for part in rule["cmd"].split("/"):
+        part = part.strip()
+        if part[:1] == "(" and part[-1:] == ")":
+            part = part[1:-1].strip()
+        out.append(part)
+    return out
+
+
+def parse_panic(arg):
+    """'hp 99% rejuvenate' / 'gp1 >80% meditate' / 'sp < 300 ritual' /
+    'gp2 <1000 unwrap/(salute corpse)/g always' -> a rule dict. No sign
+    means below; a trailing 'always' or 'combat' (the default) says when.
+    Raises ValueError with the reason."""
+    words = arg.split()
+    if not words or words[0].lower() not in PANIC_VITALS:
+        raise ValueError("vital must be one of " + "/".join(PANIC_VITALS))
+    vital, rest = words[0].lower(), words[1:]
+    op = "<"
+    if rest and rest[0] in ("<", ">"):
+        op, rest = rest[0], rest[1:]
+    elif rest and rest[0][:1] in ("<", ">"):
+        op, rest = rest[0][0], [rest[0][1:]] + rest[1:]
+    m = _PANIC_NUM_RE.match(rest[0]) if rest else None
+    if not m:
+        raise ValueError("threshold must be a number, e.g. 99% or 300")
+    rest = rest[1:] if rest else []
+    when = "combat"
+    if rest and rest[-1].lower() in ("always", "combat"):
+        when, rest = rest[-1].lower(), rest[:-1]
+    if not rest:
+        raise ValueError("no command to send")
+    rule = dict(vital=vital, op=op, value=float(m.group(1)),
+                pct=bool(m.group(2)), cmd=" ".join(rest), when=when)
+    if not all(panic_cmds(rule)):
+        raise ValueError("empty command between the /s")
+    return rule
+
+
+def _panic_max(vital, vitals, vitals_max):
+    return vitals.get(vital + "max") or vitals_max.get(vital) or None
+
+
+def panic_due(rule, vitals, vitals_max):
+    """True when the rule's vital is past its threshold. An unknown value
+    (or an unknown max for a % rule) is never due."""
+    cur = vitals.get(rule["vital"])
+    if cur is None:
+        return False
+    if rule["pct"]:
+        top = _panic_max(rule["vital"], vitals, vitals_max)
+        if not top:
+            return False
+        cur = 100.0 * cur / top
+    return cur < rule["value"] if rule["op"] == "<" else cur > rule["value"]
+
 # Windows VK_NUMPAD keycodes (NumLock ON) -> canonical KP keysym.
 WIN_NUMPAD_KEYCODES = {
     96: "KP_0", 97: "KP_1", 98: "KP_2", 99: "KP_3", 100: "KP_4",
@@ -1243,6 +1311,7 @@ class MudClient:
         # to a shared "tracked" - a fresh mud+guild starts EMPTY rather than
         # inheriting stale entries (e.g. blade's iron runes leaking onto necro).
         self.tracked = dict(self.setting(self._tracked_key(), {}) or {})
+        self.panic_rules = list(self.setting(self._panic_key(), []) or [])
         self.necro_guard = bool(self.setting("necro_guard", True))
         self.evoke_age_auto = bool(self.setting("evoke_age_auto", True))
         # Angel side + glvl: no GMCP source, learned from text and saved to
@@ -1657,6 +1726,7 @@ class MudClient:
                 top = v.get(spec.get("max", ""), 0) or \
                     self.vitals_max.get(cur_f, 0)
                 bar.set(v.get(cur_f, 0), top)
+        self._panic_check()
 
     # ------------------------------------------------ fonts
     def apply_fonts(self, family=None, size=None):
@@ -13984,6 +14054,115 @@ class MudClient:
     def _save_tracked(self):
         self.set_setting(self._tracked_key(), self.tracked)
 
+    # Per mud AND guild, like Track: the rule commands are guild powers,
+    # and the character file is shared by 3s/3k and across a Gswap.
+    def _panic_key(self):
+        return f"panic_{self.mud.lower()}_{self.guild.lower() or 'none'}"
+
+    def cmd_panic(self, arg):
+        """`Panic` lists + shows an example, `Panic remove <vital>
+        [threshold]` removes one, `Panic off` clears all, `Panic <vital> off`
+        clears that vital's rules, `Panic <vital> [<|>]<n>[%]
+        <cmd>[/<cmd>...] [combat|always]` adds a rule."""
+        words = arg.split()
+        if not words:
+            if not self.panic_rules:
+                self.write_local("[panic] no rules", "#8899aa")
+            for r in self.panic_rules:
+                self.write_local("[panic] %s -> %s (%s)" % (
+                    panic_label(r), r["cmd"], r.get("when", "combat")),
+                    "#8899aa")
+            self.write_local(
+                "[panic] e.g. Panic hp 99% rejuvenate  |  Panic gp1 >80% "
+                "meditate always  |  Panic sp 300 a/(b c)  |  "
+                "Panic remove hp [99%]", "#8899aa")
+            return
+        if words[0].lower() == "remove":
+            self._panic_remove(words[1:])
+            return
+        if words == ["off"] or (len(words) == 2 and words[1] == "off"):
+            v = words[0].lower() if len(words) == 2 else None
+            self.panic_rules = [r for r in self.panic_rules
+                                if v is not None and r["vital"] != v]
+            self.set_setting(self._panic_key(), self.panic_rules)
+            self.write_local("[panic] %s rules cleared" % (v or "all"),
+                             "#66cc66")
+            return
+        try:
+            rule = parse_panic(arg)
+        except ValueError as e:
+            self.write_local(f"[panic] {e}. Usage: Panic hp 99% rejuvenate"
+                             " | Panic gp1 >80% meditate", "#cc6666")
+            return
+        if self.vitals.get(rule["vital"]) is None:
+            self.write_local(f"[panic] no {rule['vital']} reading yet - "
+                             "rule not added", "#cc6666")
+            return
+        if rule["pct"] and not _panic_max(rule["vital"], self.vitals,
+                                          self.vitals_max):
+            self.write_local(f"[panic] {rule['vital']} max not known yet - "
+                             "use a number, or retry once it shows",
+                             "#cc6666")
+            return
+        self.panic_rules.append(rule)
+        self.set_setting(self._panic_key(), self.panic_rules)
+        self.write_local("[panic] added: %s -> %s (%s)" % (
+            panic_label(rule), rule["cmd"], rule["when"]), "#66cc66")
+
+    def _panic_remove(self, words):
+        """`remove hp` takes hp's only rule; with several, a threshold
+        (`remove hp 99%`, `remove gp1 >80%`) picks one. No sign matches
+        either direction."""
+        if not words or len(words) > 2:
+            self.write_local("[panic] usage: Panic remove hp [99%]",
+                             "#cc6666")
+            return
+        v = words[0].lower()
+        hits = [r for r in self.panic_rules if r["vital"] == v]
+        if len(words) == 2:
+            t = words[1]
+            op = t[0] if t[:1] in ("<", ">") else None
+            m = _PANIC_NUM_RE.match(t[1:] if op else t)
+            if not m:
+                self.write_local(f"[panic] bad threshold '{t}'", "#cc6666")
+                return
+            val, pct = float(m.group(1)), bool(m.group(2))
+            hits = [r for r in hits if r["value"] == val and r["pct"] == pct
+                    and (op is None or r["op"] == op)]
+        if not hits:
+            self.write_local("[panic] no matching %s rule" % v, "#cc6666")
+            return
+        if len({panic_label(r) for r in hits}) > 1:
+            self.write_local("[panic] %d %s rules - say which: %s" % (
+                len(hits), v, ", ".join("Panic remove " + panic_label(r)
+                                        for r in hits)), "#cc6666")
+            return
+        self.panic_rules = [r for r in self.panic_rules if r not in hits]
+        self.set_setting(self._panic_key(), self.panic_rules)
+        for r in hits:
+            self.write_local("[panic] removed: %s -> %s" % (
+                panic_label(r), r["cmd"]), "#66cc66")
+
+    def _panic_check(self, now=None):
+        """Runs on every vitals update and on the 1s tick, so a rule reacts
+        to whichever vitals source arrives first; each rule sends at most
+        once a second. Not manual: deadman still blocks it."""
+        rules = getattr(self, "panic_rules", None)
+        if not rules or not (self.conn and self.conn.alive):
+            return
+        now = time.time() if now is None else now
+        last = self.__dict__.setdefault("_panic_last", {})
+        for r in rules:
+            key = (r["vital"], r["op"], r["value"], r["pct"], r["cmd"])
+            if now - last.get(key, 0) < 1.0:
+                continue
+            if r.get("when", "combat") == "combat" and not self.in_combat:
+                continue
+            if panic_due(r, self.vitals, self.vitals_max):
+                last[key] = now
+                for cmd in panic_cmds(r):
+                    self.send_line(cmd)
+
     def cmd_track(self, arg):
         """`Track` lists tracked items; `Track <name> [low]` starts/updates
         one (low = highlight dim-red when the count drops below it). <name>
@@ -15842,6 +16021,7 @@ class MudClient:
                 text=f"DM {self.fmt_mmss(dm_limit - manual_idle)}",
                 fg="#66cc66")
         self._poll_reminders(now)
+        self._panic_check(now)
         self._touch_last_seen(now)
         self._cart_tick(now)
         self._craft_tick()
@@ -16016,7 +16196,7 @@ class MudClient:
         "Vskills", "Missionlist", "VNlist",
         "Chaossea", "Pouchtrim", "Cube", "Satchel",
         "Herds", "Craft", "Wilds", "Find", "Battle", "Highlight",
-        "Toguild", "toguild", "Consecrate")
+        "Toguild", "toguild", "Consecrate", "Panic")
 
     # ------------------------------------------------ smart dictionary
     def _vocab_path(self):
@@ -18861,6 +19041,8 @@ class MudClient:
             self.cmd_satchel(arg)
         elif name == "consecrate":
             self.cmd_consecrate(arg)
+        elif name == "panic":
+            self.cmd_panic(arg)
         elif name == "herds":
             self.cmd_herds(arg)
         elif name == "craft":
@@ -19355,6 +19537,12 @@ Capitalised words (Bot, Go, Map*...) work without '#'; lowercase goes to the MUD
   #stop                               kill switch for Bot/Hunt/Fence/Run/Explore/Chart/Agent/macros (not Chaossea)
   Esc                                 panic key: unfreeze output, else stop automation, else clear input
   #deadman <minutes|off>              idle cutoff: stop automation after N minutes without input
+  Panic hp 99% rejuvenate             send a command each second hp is under 99% (sp 300 = flat number)
+  Panic gp1 >80% meditate             ... or while a vital is OVER a threshold (hp/sp/gp1/gp2)
+  Panic gp2 <1000 a/(b c)/d always    several commands split by /; only in combat unless 'always'
+  Panic                               list rules + a syntax example
+  Panic remove hp [99%]               remove hp's rule (threshold picks one of several)
+  Panic off | Panic hp off            clear all / clear one vital (lowercase panic goes to the mud)
   Bot                                 roam this area, fighting aggro mobs as they engage
   Bot mapless                         same, by direction only (zones that can't be charted)
   Hunt                                roam this area and actively attack every mob
