@@ -102,6 +102,9 @@ from my preferred character(s) long enough to playtest them.
 - **During a fight**: `Combat` runs a start-of-fight routine, plus
   conditional steps such as "if the fight passes 5 rounds and the
   enemy is still above 50%, do this".
+- **`Panic`** sends a command, or a `/` chain of them, every second a
+  vital is past a threshold: `Panic hp 99% rejuvenate`, `Panic gp1 >80%
+  meditate always`. Combat-only unless you add `always`.
 
 ### Records and tracking
 
