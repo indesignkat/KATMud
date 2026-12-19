@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 *.db-shm
 *.db-wal
+logs/
+webstate/
+tests/
+supporting docs/
+muds/3s/*-backup-*.db

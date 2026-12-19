@@ -132,6 +132,22 @@ HOLD_NAMES = {
     9: "Sverkersby", 10: "Ericsgard", 11: "Birka",
     12: "Lejre", 13: "Nidaros",
 }
+# Hold id -> the city as the mud spells it (HOLD_NAMES above is for
+# display and has 'Imair' / 'Lodbrok'). The first word, lowercased, is
+# what `vtrade goods <city>` and `vtrade dispatch sell` take - verified
+# by the Android client.
+HOLD_CITIES = {
+    0: "Midgard", 1: "Lodbrok's Hold", 2: "Eiriksby", 3: "Imaird",
+    4: "Holmgard", 5: "Hafrfjord", 6: "Uppsala", 7: "Borgarfjord",
+    8: "Vestergotland", 9: "Sverkersby", 10: "Ericsgard", 11: "Birka",
+    12: "Lejre", 13: "Nidaros",
+}
+
+
+def city_word(city):
+    """'Lodbrok's Hold' -> 'lodbrok': the word vtrade commands take."""
+    word = city.split(" ")[0].lower()
+    return word[:-2] if word.endswith("'s") else word
 
 
 def parse_tgoods(value):
@@ -1304,6 +1320,7 @@ def sell_plan(state, hold=DEFAULT_HOLD_GOODS, hid=None):
                 best[good] = {
                     "good": good, "daler": daler, "sell": sell,
                     "units": units, "stock": stock[good], "demand": dem,
+                    "hid": hold_id,
                     "city": HOLD_NAMES.get(hold_id,
                                            "Hold %s" % hold_id),
                 }
@@ -1341,6 +1358,128 @@ def standing_note(state, hid):
         except ValueError:
             return title
     return ""
+
+
+# --- `vtrade goods <city>` readout (the Goods button) -----------------
+# The mud stopped sending Guild.TradeGoods (none since 2026-11-15), so the
+# Goods button reads all 14 tables and turns them into a TGOODS value.
+# Header '-~*   Midgard - Trade Goods', then rows of
+# Good / Buy / Sell / Supply / Demand / Affinity; supply 'none' and
+# demand 'done' read 0.
+GOODS_HEAD_RE = re.compile(r"^-~\*\s+(.+?) - Trade Goods\b")
+GOODS_ROW_RE = re.compile(
+    r"^-~\*\s+([A-Za-z]+(?: [A-Za-z]+)*)\s+(\d+)\s+(\d+)\s+(none|\d+)"
+    r"\s+(done|\d+)\s+([a-z]+(?: [a-z]+)*)?")
+GOODS_FOOTER = "Sort: vtrade goods"
+# Affinity -> the TGOODS level. Pinned against the 2026-08-23 log, where
+# the readout and the wire came from the same session (high demand = 3,
+# in demand = 2, slight demand = 1, neutral = 0, minor export = -1,
+# export = -2). An unknown word reads neutral.
+GOODS_AFFINITY = {"high demand": 3, "in demand": 2, "slight demand": 1,
+                  "neutral": 0, "minor export": -1, "export": -2}
+_GOOD_LETTER = {name: letter for letter, name in GOOD_NAMES.items()}
+
+
+def goods_header_hold(line):
+    """A `vtrade goods` header line -> its hold id, or None."""
+    m = GOODS_HEAD_RE.match(line)
+    if not m:
+        return None
+    word = city_word(m.group(1).strip())
+    for hid, city in HOLD_CITIES.items():
+        if city_word(city) == word:
+            return hid
+    return None
+
+
+def parse_goods_row(line):
+    """One `vtrade goods` table row -> (good, level, supply, demand, buy,
+    sell), or None."""
+    m = GOODS_ROW_RE.match(line)
+    if not m:
+        return None
+    good = _canon_good(m.group(1))
+    if good not in _GOOD_LETTER:
+        return None
+
+    def n(i):
+        return int(m.group(i)) if m.group(i).isdigit() else 0
+    return (good, GOODS_AFFINITY.get(m.group(6) or "", 0),
+            n(4), n(5), n(2), n(3))
+
+
+def goods_tgoods(pulled):
+    """{hid: {good: (level, sup, dem, buy, sell)}} -> a TGOODS value, so
+    sell_plan and the Goods tab read pulled prices like the old feed."""
+    return "|".join(
+        f"{hid}=" + ";".join(
+            f"{_GOOD_LETTER[g]}:{lvl}:{sup}:{dem}:{buy}:{sell}"
+            for g, (lvl, sup, dem, buy, sell) in pulled[hid].items())
+        for hid in sorted(pulled))
+
+
+def dispatch_command(row):
+    """The cart for a sell_plan row. Verified live 2026-09-23 (Android):
+    the mud took `sell 203 salted sverkersby` / `175 fine eiriksby`."""
+    return (f"vtrade dispatch sell {row['units']} "
+            f"{row['good'].split('_')[0]} "
+            f"{city_word(HOLD_CITIES[row['hid']])}")
+
+
+def stock_note(row):
+    """' of <stock>', plus ' ALL' when the sale empties the warehouse of
+    that good."""
+    return f" of {row['stock']}" + (" ALL" if row["units"] >= row["stock"]
+                                    else "")
+
+
+def goods_popup_label(row):
+    """One Goods popup row: 'Gemstones x10 of 10 ALL -> Midgard  2,630d
+    100% of max  band 100%'."""
+    text = (f"{pretty_name(row['good'])} x{row['units']}{stock_note(row)}"
+            f" -> {row['city']}  {row['daler']:,}d")
+    if row.get("max_sell"):
+        text += f"  {row['pct_max']}% of max"
+    if row.get("band") is not None:
+        text += f"  band {row['band']}%"
+    return text
+
+
+STANDING_HOLD = 0
+STANDING_TOP = 3
+# The Goods popup lists no sale netting under this, in any section: a
+# small sale is not worth a cart trip.
+POPUP_MIN_DALER = 10000
+
+
+def popup_sections(state, bands, hold=DEFAULT_HOLD_GOODS,
+                   sell_pct=SELL_PCT_MAX, band_pct=SELL_BAND_PCT,
+                   margin=MIDGARD_MARGIN_PCT):
+    """The Goods popup's and the Goods tab's All view's sections:
+    {'deals', 'not_optimal', 'standing', 'held'} lists of sell_plan rows,
+    each netting at least POPUP_MIN_DALER. Deals pass the tab's Sell now
+    rules (Midgard routing kept); every other non-held row is Not
+    optimal, highest daler first - a maxed-out warehouse loses
+    production, so a weak sale can still beat none. Standing is the
+    tab's Best at Midgard."""
+    def big(rs):
+        return [r for r in rs if r["daler"] >= POPUP_MIN_DALER]
+    rows = sell_plan(state, hold)
+    classify_sells(rows, bands, sell_pct, band_pct)
+    held = [r for r in rows if r["held"]]
+    midgard = sell_plan(state, hold, hid=STANDING_HOLD)
+    rows = big(route_to_midgard([r for r in rows if not r["held"]],
+                                midgard, bands, margin, band_pct))
+    deals = [r for r in rows if r["verdict"] == "sell"]
+    return {
+        "deals": deals,
+        "not_optimal": sorted((r for r in rows if r not in deals),
+                              key=lambda r: -r["daler"]),
+        "standing": standing_sells(
+            big(r for r in midgard if not r["held"]), bands, band_pct,
+            STANDING_TOP),
+        "held": big(held),
+    }
 
 
 def parse_weather(value):
@@ -4754,8 +4893,7 @@ class VikingStatus(tk.Toplevel):
         txt.insert("end", f"   {r['city']:<15}", "val")
         txt.insert("end", f"{r['sell']:>4} ea", "cycle")
         txt.insert("end", f"  x{r['units']}", "num")
-        if r["units"] < r["stock"]:
-            txt.insert("end", f" of {r['stock']}", "dim")
+        txt.insert("end", stock_note(r), "dim")
         if r["max_sell"]:
             # What this sale gives up: the best price ANY city lists for
             # the good, whether or not that city currently wants it.
@@ -4801,56 +4939,42 @@ class VikingStatus(tk.Toplevel):
         else:
             txt.insert("end", "Bands unknown - type vtrade prices\n",
                        "dim")
-        rows = sell_plan(state, self.hold_goods)
-        classify_sells(rows, bands, self.sell_pct, self.band_pct)
-        held = [r for r in rows if r["held"]]
-        rows = route_to_midgard(
-            [r for r in rows if not r["held"]],
-            sell_plan(state, self.hold_goods, hid=self.STANDING_HOLD),
-            bands, self.midgard_margin, self.band_pct)
-        sellable = [r for r in rows if r["verdict"] == "sell"]
-        waiting = [r for r in rows if r["verdict"] == "wait"]
-        txt.insert("end", "Sell now", "sec")
-        if sellable:
-            txt.insert("end", f"   {sum(r['daler'] for r in sellable):,}"
+        # Same sections and 10k floor as the Goods popup,
+        # without the dispatch buttons.
+        sec = popup_sections(state, bands, self.hold_goods, self.sell_pct,
+                             self.band_pct, self.midgard_margin)
+        deals = sec["deals"]
+        txt.insert("end", f"Sales of {POPUP_MIN_DALER:,}+ daler only\n\n",
+                   "dim")
+        txt.insert("end", "Deals", "sec")
+        if deals:
+            txt.insert("end", f"   {sum(r['daler'] for r in deals):,}"
                               f" daler on the table", "gold")
         txt.insert("end", f"   (>={self.sell_pct}% of max, band"
                           f" >={self.band_pct}%)\n", "dim")
-        if not sellable:
-            txt.insert("end", "  Nothing worth selling now.\n", "dim")
-        for r in sellable:
+        if not deals:
+            txt.insert("end", "  No deals now.\n", "dim")
+        for r in deals:
             self._sell_row(txt, r)
-        if waiting:
-            txt.insert("end", "\nWorth waiting for", "sec")
-            txt.insert("end", f"   (>={WAIT_PCT_MAX}% of max, band"
-                              f" >={self.band_pct}%)\n", "dim")
-            for r in waiting:
+        if sec["not_optimal"]:
+            txt.insert("end", "\nNot optimal", "sec")
+            txt.insert("end", "   (sells, but misses a Deal rule)\n",
+                       "dim")
+            for r in sec["not_optimal"]:
                 self._sell_row(txt, r)
-        if held:
+        self._render_standing_sells(txt, state, sec["standing"])
+        if sec["held"]:
             txt.insert("end", "\nHolding back", "sec")
             txt.insert("end", "   (setting: trade_hold_goods)\n", "dim")
-            for r in held:
+            for r in sec["held"]:
                 self._sell_row(txt, r)
-        self._render_standing_sells(txt, state, bands)
 
-    # Trading with a city raises standing there, and Midgard is the one
-    # hold that runs no missions - selling to it is the only lever on
-    # that standing, so its best rows are worth showing even when the
-    # money is better elsewhere.
-    STANDING_HOLD = 0
-    STANDING_TOP = 3
-
-    def _render_standing_sells(self, txt, state, bands):
-        rows = standing_sells(
-            [r for r in sell_plan(state, self.hold_goods,
-                                  hid=self.STANDING_HOLD)
-             if not r["held"]], bands, self.band_pct, self.STANDING_TOP)
+    def _render_standing_sells(self, txt, state, rows):
         if not rows:
             return
-        city = HOLD_NAMES.get(self.STANDING_HOLD,
-                              "Hold %s" % self.STANDING_HOLD)
+        city = HOLD_NAMES.get(STANDING_HOLD, "Hold %s" % STANDING_HOLD)
         txt.insert("end", f"\nBest at {city}", "sec")
-        note = standing_note(state, self.STANDING_HOLD)
+        note = standing_note(state, STANDING_HOLD)
         txt.insert("end", "   for standing" + (f" · {note}" if note
                                                else "") + "\n", "dim")
         for r in rows:
@@ -4887,8 +5011,10 @@ class VikingStatus(tk.Toplevel):
             txt.insert("end", "Band unknown - type vtrade prices\n", "dim")
         txt.insert("end", "\n")
         if not rows:
-            txt.insert("end", "  No market data for this good yet.\n",
-                       "dim")
+            # TGOODS comes only from the Goods button's pull now (the
+            # mud stopped sending Guild.TradeGoods around 2026-11-15)
+            txt.insert("end", "  No market data yet - click Goods in the"
+                              " main window.\n", "dim")
             return
 
         def sym(level):

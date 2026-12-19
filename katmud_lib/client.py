@@ -244,17 +244,32 @@ DEFAULT_VITALS = [
     {"label": "Enemy", "enemy": True, "color": "#aa3333", "width": 260},
 ]
 
-PANIC_VITALS = ("hp", "sp", "gp1", "gp2")
-_PANIC_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)(%?)$")
+RAW_VITALS = ("hp", "sp", "gp1", "gp2")
+_THRESH_RE = re.compile(r"^(\d+(?:\.\d+)?)(%?)$")
 
 
-def panic_label(rule):
+def vital_names(vitals_cfg):
+    """Every word a vital can be typed as -> its bar spec: the raw hp/sp/
+    gp1/gp2 keys, then each guild bar's label and cur key ('seid', 'will',
+    'consecration'). A guild bar wins over the raw default, so its own max
+    key is used (Fremen Cycling is gp2 over gp1max)."""
+    names = {raw: {"label": raw, "cur": raw, "max": raw + "max"}
+             for raw in RAW_VITALS}
+    for bar in vitals_cfg or ():
+        if bar.get("enemy") or not bar.get("cur"):
+            continue
+        names[bar["cur"].lower()] = bar
+        names[str(bar.get("label") or bar["cur"]).lower()] = bar
+    return names
+
+
+def rule_label(rule, name=None):
     """'hp <99%' - the vital and threshold, as typed to remove it."""
-    return "%s %s%g%s" % (rule["vital"], rule["op"], rule["value"],
+    return "%s %s%g%s" % (name or rule["vital"], rule["op"], rule["value"],
                           "%" if rule["pct"] else "")
 
 
-def panic_cmds(rule):
+def upkeep_cmds(rule):
     """'unwrap/(salute corpse)/g' -> ['unwrap', 'salute corpse', 'g']."""
     out = []
     for part in rule["cmd"].split("/"):
@@ -265,52 +280,79 @@ def panic_cmds(rule):
     return out
 
 
-def parse_panic(arg):
-    """'hp 99% rejuvenate' / 'gp1 >80% meditate' / 'sp < 300 ritual' /
-    'gp2 <1000 unwrap/(salute corpse)/g always' -> a rule dict. No sign
-    means below; a trailing 'always' or 'combat' (the default) says when.
-    Raises ValueError with the reason."""
+def _parse_threshold(arg, names):
+    """'<vital> [<|>]<n>[%] rest...' -> (rule dict without cmd, rest words).
+    No sign means below. The vital may be any word in `names`; the rule
+    keeps the bar's cur key."""
     words = arg.split()
-    if not words or words[0].lower() not in PANIC_VITALS:
-        raise ValueError("vital must be one of " + "/".join(PANIC_VITALS))
-    vital, rest = words[0].lower(), words[1:]
+    if not words or words[0].lower() not in names:
+        raise ValueError("vital must be one of " + "/".join(
+            sorted(set(names))))
+    vital, rest = names[words[0].lower()]["cur"].lower(), words[1:]
     op = "<"
     if rest and rest[0] in ("<", ">"):
         op, rest = rest[0], rest[1:]
     elif rest and rest[0][:1] in ("<", ">"):
         op, rest = rest[0][0], [rest[0][1:]] + rest[1:]
-    m = _PANIC_NUM_RE.match(rest[0]) if rest else None
+    m = _THRESH_RE.match(rest[0]) if rest else None
     if not m:
         raise ValueError("threshold must be a number, e.g. 99% or 300")
-    rest = rest[1:] if rest else []
-    when = "combat"
+    return (dict(vital=vital, op=op, value=float(m.group(1)),
+                 pct=bool(m.group(2))), rest[1:])
+
+
+def parse_upkeep(arg, names=None):
+    """'hp 99% rejuvenate' / 'gp1 >80% meditate' / 'sp < 300 ritual' /
+    'gp2 <1000 unwrap/(salute corpse)/g combat' -> a rule dict. A trailing
+    'always' (the default) or 'combat' says when. Raises ValueError with
+    the reason."""
+    rule, rest = _parse_threshold(arg, names or vital_names(()))
+    when = "always"
     if rest and rest[-1].lower() in ("always", "combat"):
         when, rest = rest[-1].lower(), rest[:-1]
     if not rest:
         raise ValueError("no command to send")
-    rule = dict(vital=vital, op=op, value=float(m.group(1)),
-                pct=bool(m.group(2)), cmd=" ".join(rest), when=when)
-    if not all(panic_cmds(rule)):
+    rule.update(cmd=" ".join(rest), when=when)
+    if not all(upkeep_cmds(rule)):
         raise ValueError("empty command between the /s")
     return rule
 
 
-def _panic_max(vital, vitals, vitals_max):
-    return vitals.get(vital + "max") or vitals_max.get(vital) or None
+def parse_trigger(arg, names=None):
+    """A Panic trigger: 'sp 300' / 'consecration >90%' - a threshold with
+    no command (the one escape command is set apart)."""
+    rule, rest = _parse_threshold(arg, names or vital_names(()))
+    if rest:
+        raise ValueError("a Panic trigger takes no command (set the escape "
+                         "with Panic <command>, or use Upkeep for a "
+                         "per-vital command)")
+    return rule
 
 
-def panic_due(rule, vitals, vitals_max):
+def upkeep_due(rule, vitals, vitals_max, max_key=None):
     """True when the rule's vital is past its threshold. An unknown value
     (or an unknown max for a % rule) is never due."""
     cur = vitals.get(rule["vital"])
     if cur is None:
         return False
     if rule["pct"]:
-        top = _panic_max(rule["vital"], vitals, vitals_max)
+        top = (vitals.get(max_key or rule["vital"] + "max")
+               or vitals_max.get(rule["vital"]))
         if not top:
             return False
         cur = 100.0 * cur / top
     return cur < rule["value"] if rule["op"] == "<" else cur > rule["value"]
+
+# A typed long direction ('north') is the same move as the listed 'n'.
+SHORT_DIRS = {"north": "n", "south": "s", "east": "e", "west": "w",
+              "northeast": "ne", "northwest": "nw", "southeast": "se",
+              "southwest": "sw", "up": "u", "down": "d"}
+
+# Panic reverse's fallback: the compass reverse of the exit just taken.
+REVERSE_EXITS = dict(mapsql.REVERSE_DIRS, north="south", south="north",
+                     east="west", west="east", northeast="southwest",
+                     southwest="northeast", northwest="southeast",
+                     southeast="northwest", up="down", down="up")
 
 # Windows VK_NUMPAD keycodes (NumLock ON) -> canonical KP keysym.
 WIN_NUMPAD_KEYCODES = {
@@ -678,6 +720,12 @@ class MudClient:
         self._overview_good = None      # a market overview mid-read
         self._caps_lines = None         # a `vtrade stock` readout mid-read
         self._raid_caps = {}            # good -> the cap set on it
+        self._goods_pulling = False     # the Goods button's pull is running
+        self._goods_hold = None         # hold whose table is being read
+        self._goods_done = set()        # holds whose table has ended
+        self._goods_pulled = {}         # hid -> {good: (lvl, sup, dem, buy, sell)}
+        self._goods_job = None          # the pull's finish timer
+        self._goods_win = None          # the best-sells popup
         self._missionlist_capture = False  # arming flag for `vmission list`
         self._missionlist_lines = []    # accumulated `vmission list` lines
         self._missionlist_saw_board = False  # True once 'Global Mission Board' seen
@@ -1311,7 +1359,7 @@ class MudClient:
         # to a shared "tracked" - a fresh mud+guild starts EMPTY rather than
         # inheriting stale entries (e.g. blade's iron runes leaking onto necro).
         self.tracked = dict(self.setting(self._tracked_key(), {}) or {})
-        self.panic_rules = list(self.setting(self._panic_key(), []) or [])
+        self._load_upkeep_panic()
         self.necro_guard = bool(self.setting("necro_guard", True))
         self.evoke_age_auto = bool(self.setting("evoke_age_auto", True))
         # Angel side + glvl: no GMCP source, learned from text and saved to
@@ -1500,6 +1548,11 @@ class MudClient:
             self.tb[key] = lbl
         self.tb["deadman"].configure(fg="#66cc66")
         self.tb["room"].configure(fg="#ccccff")
+        if self.guild.lower() == "vikings":
+            tk.Button(self.topbar, text="Goods", command=self.cmd_goods,
+                      bg="#33334d", fg="#ccccff", relief="flat",
+                      font=self.small_font, padx=8, pady=0
+                      ).pack(side="right", padx=4)
 
         # --- main split ---
         self.paned = tk.PanedWindow(self.root, orient="horizontal",
@@ -1726,7 +1779,7 @@ class MudClient:
                 top = v.get(spec.get("max", ""), 0) or \
                     self.vitals_max.get(cur_f, 0)
                 bar.set(v.get(cur_f, 0), top)
-        self._panic_check()
+        self._vital_rules_check()
 
     # ------------------------------------------------ fonts
     def apply_fonts(self, family=None, size=None):
@@ -1970,7 +2023,7 @@ class MudClient:
         # it before touching the entry/chart buffer, so a long Explore (or any
         # automation) can always be interrupted with a single keypress.
         if self._bot_on or self._run_on or self._explore_on \
-                or self._agent_on or self._macro_on:
+                or self._agent_on or self._macro_on or self._chaossea_on:
             self._stop_all_automation("Esc")
             self.entry.delete(0, "end")
             return "break"
@@ -2526,16 +2579,19 @@ class MudClient:
         # vnum can only be an in-place refresh. Release the gate at once
         # instead of stalling the full no-BAD window - that ~2.5s wait on
         # every glance was the bulk of the charting slog.
-        if (self._sql_ddd is not None and self._sql_bad is None
-                and self._sql_chart_move is not None):
+        if self._sql_ddd is not None and self._sql_bad is None:
+            gated = self._sql_chart_move is not None
             pe = mapparse.parse_exits(self._sql_ddd)
             if (pe.vnum is not None
                     and self._sql_resolve_low5(pe.vnum)
-                    == self._sql_chart_from):
+                    == (self._sql_chart_from if gated
+                        else self._sql_cur_vnum)):
                 if pe.exits:
                     self.exits = pe.exits
                     self.map.update_room(exits=pe.exits)
                 self._sql_ddd = None
+                if not gated:
+                    return              # free-running: no gate to release
                 self._sql_chart_dbg(
                     f"refresh in {self._sql_chart_from} "
                     f"('{self._sql_chart_move}') - no move, gate released")
@@ -2615,6 +2671,21 @@ class MudClient:
                 self._sql_chart_dbg(f"late arrival - recovered move '{via}' "
                                     f"from {frm}")
         self._sql_late_move = None
+        free = frm is None and via is None
+        if free:
+            # Nothing went through the gate: work out which sent command
+            # (if any) brought us here.
+            frm = self._sql_cur_vnum
+            via = self._sql_attribute(frm, obs.vnum)
+            if via is None:
+                frm = None
+        else:
+            self.__dict__.setdefault("_sql_sent", deque()).clear()
+        # Moves still queued at the mud: a `rating` sent now would be
+        # answered for wherever they land, not for this room.
+        outstanding = free and any(
+            c in self.COMPASS_DIRS or c in [e.lower() for e in obs.exits]
+            for c, _t in self.__dict__.get("_sql_sent", ()))
         self._sql_cur_vnum = obs.vnum       # full id (parse_packets recovered)
         self._sql_learn_vnum(obs.vnum)
         self._sql_migrate_truncated(obs)
@@ -2638,12 +2709,30 @@ class MudClient:
                 # Re-rate now to backfill it - so walking/Exploring an area in
                 # Chart mode fills in every missing area_id. Gate stays shut
                 # until sql_finish_room reopens it (pend stays None -> the
-                # refresh path just sets the area).
+                # refresh path just sets the area). Not while a rating is
+                # already out or moves are in flight - the reply would land
+                # on the wrong room; a later visit backfills it.
                 self.sql_set_status()
+                if outstanding or self._sql_pending is not None \
+                        or getattr(self, "_sql_rating_pending", False):
+                    self._sql_gate_release()
+                    return
                 self.sql_send_rating()
                 return
             self.sql_set_status()
             self._sql_gate_release()
+            return
+        # Only one room can wait on `rating` at a time, and `rating` is
+        # answered for wherever the mud has you when it reads it - so with a
+        # rating already out, or moves still queued at the mud, leave this
+        # room for a later visit rather than file it under the wrong area
+        # (or chart a player house). Following carries on regardless.
+        if self._sql_pending is not None or outstanding:
+            self._sql_chart_dbg(
+                f"new room {obs.vnum} not charted yet - "
+                + ("a rating is still out" if self._sql_pending is not None
+                   else "moves still in flight") + "; next visit charts it")
+            self.sql_set_status()
             return
         # new room: hold it until rating reveals area + house status; the
         # gate stays closed until sql_finish_room finishes (or times out).
@@ -2704,6 +2793,107 @@ class MudClient:
                     break
         self.mapdb.link_exit(from_v, direction, dst)
         self._sql_chart_dbg(f"linked {from_v} -{direction}-> {dst}")
+
+    def _sql_stale_move_check(self, now):
+        """Tick: a listed exit sent more than the no-room window ago with no
+        room packet since most likely put us in a room with no number (the
+        3s Megatech elevator) - forget the position until the next packet,
+        as the gate's timeout did for typed moves. Never for Explore/Agent:
+        their probes into closed doors must not stall them."""
+        q = self.__dict__.get("_sql_sent")
+        if not q or not self._sql_charting or self._sql_cur_vnum is None \
+                or self._explore_on or self._agent_on:
+            return
+        win = max(500, int(self.setting("chart_nobad_ms",
+                                        self._SQL_CHART_NOBAD_MS))) / 1000.0
+        exits = None
+        for c, t in q:
+            if now - t <= win:
+                return
+            if exits is None:
+                exits = self._sql_from_exits(self._sql_cur_vnum)
+            if c in exits:
+                self._sql_chart_dbg(f"'{c}' from {self._sql_cur_vnum} sent "
+                                    "no room - position unknown until the "
+                                    "next packet")
+                self._sql_cur_vnum = None
+                q.clear()
+                return
+
+    def _sql_note_sent(self, cmd):
+        """Remember a command sent while charting, for _sql_attribute."""
+        c = cmd.strip().lower()
+        if not c:
+            return
+        q = self.__dict__.setdefault("_sql_sent", deque())
+        q.append((SHORT_DIRS.get(c, c), time.time()))
+        while len(q) > 40:
+            q.popleft()
+
+    def _sql_from_exits(self, frm):
+        """Exit name (direction or special command) -> destination vnum or
+        None, for the room a move left: the map's exits, overridden by that
+        room's own Room.Info where we have it (the mud's word wins)."""
+        out = {}
+        if self.mapdb is not None and self.mapdb.has_room(frm):
+            for e in self.mapdb.iter_exits(frm):
+                out[e["direction"].lower()] = e["to_vnum"]
+                if e["command"]:
+                    out[e["command"].lower()] = e["to_vnum"]
+        prev = getattr(self, "_gmcp_prev_room", None)
+        if prev and prev[0] == frm:
+            for d, v in prev[1].items():
+                d = str(d).lower()
+                if isinstance(v, int) and v > 0:
+                    out[d] = v
+                else:
+                    out.setdefault(d, None)
+        return out
+
+    def _sql_attribute(self, frm, dst):
+        """Which sent command moved us frm -> dst, or None. Consumes it and
+        everything sent before it (processed already, so not moves).
+          1. an exit of frm the mud/map says leads to dst,
+          2. else the OLDEST listed exit of frm not known to lead elsewhere
+             (a fast walk n;n;e is consumed one step per room packet),
+          3. else a lone unlisted command - a hidden exit (climb tree),
+          4. else nothing: following carries on, the step isn't charted.
+        A listed exit left unanswered past the no-room window means a move
+        landed somewhere with no room number (the Megatech elevator), so
+        frm is no longer where we were: chart nothing."""
+        q = self.__dict__.setdefault("_sql_sent", deque())
+        if frm is None:
+            q.clear()
+            return None
+        exits = self._sql_from_exits(frm)
+        now = time.time()
+        win = max(500, int(self.setting("chart_nobad_ms",
+                                        self._SQL_CHART_NOBAD_MS))) / 1000.0
+        stale = False
+        while q and now - q[0][1] > win:
+            stale = stale or q[0][0] in exits
+            q.popleft()
+        if stale:
+            q.clear()
+            self._sql_chart_dbg(f"a move from {frm} went unanswered - "
+                                f"position unknown, {dst} not linked")
+            return None
+        cmds = [c for c, _t in q]
+        pick = next((i for i, c in enumerate(cmds)
+                     if exits.get(c) == dst), None)
+        if pick is None:
+            pick = next((i for i, c in enumerate(cmds)
+                         if c in exits and not exits[c]), None)
+        if pick is None and len(cmds) == 1 and cmds[0] not in exits:
+            pick = 0
+        if pick is None:
+            q.clear()
+            self._sql_chart_dbg(f"can't tell which of {cmds} moved {frm} "
+                                f"-> {dst} - not linked")
+            return None
+        for _ in range(pick + 1):
+            q.popleft()
+        return cmds[pick]
 
     # ---- charting lockstep gate ----
     # No-BAD release window. A command that produced no room packet by now
@@ -2822,9 +3012,9 @@ class MudClient:
             self._sql_gate_open = True
             if announce:
                 self.write_local(
-                    "[CHART ON - building the map: one move at a time, gated "
-                    "on the room packet. Esc clears the queue; Chart again to "
-                    "leave.]", "#ffaa44")
+                    "[CHART ON - building the map from each room packet; "
+                    "commands go out at once (Explore still steps one at a "
+                    "time). Chart again to leave.]", "#ffaa44")
             self._sql_chart_current_room()
         elif not on and self._sql_charting:
             n = len(self._sql_chart_buf)
@@ -2897,6 +3087,9 @@ class MudClient:
         if wiz is not None and wiz.rate(self) is True:
             return                      # wizard area: area comes from path
         self._rating_sent_at = time.time()
+        # The room this rating is FOR - a reply that lands after a move must
+        # not backfill the room we have since walked into.
+        self._sql_rating_vnum = self._sql_cur_vnum
         self._sql_rating_pending = True
         self._sql_rating_active = True
         self._sql_rate_overland = False
@@ -2995,7 +3188,7 @@ class MudClient:
         is_house = coder.strip().lower() == "house"
 
         if pend is None:
-            v = self._sql_cur_vnum
+            v = self.__dict__.get("_sql_rating_vnum") or self._sql_cur_vnum
             if v is not None and area and self.mapdb.has_room(v):
                 self.mapdb.set_room_area(
                     v, self.mapdb.get_or_create_area(area, coder))
@@ -3647,15 +3840,12 @@ class MudClient:
             self._on_combat_change(value)
 
     def _on_combat_change(self, fighting):
-        """Combat just started or ended. Auto-pause MANUAL charting for the
-        fight so typed commands (attack/flee/heal) flow immediately instead
-        of queuing behind the lockstep gate, then resume when it's over.
-
-        Skipped while an auto-walker (Bot/Hunt/Run/Explore/Agent) drives -
-        those manage the gate and combat themselves. Resume is debounced so
-        a flapping enemy field or an immediate next mob doesn't thrash the
-        mode (and post-kill loot/text settles first)."""
+        """Combat just started or ended. Manual charting no longer pauses
+        for a fight: nothing waits behind the gate any more (free-running
+        charting, 2026-12-19), so it charts straight through. Only a pause
+        left over from before that (a #hotswap mid-fight) is resumed."""
         if fighting:
+            self._panic_reverse_arm()
             self._combat_start_fired = False
             self._combat_if_fired = set()
             self._try_combat_start()
@@ -3667,18 +3857,7 @@ class MudClient:
             return
         if self._bot_on or self._run_on or self._explore_on or self._agent_on:
             return
-        if self.chart_ignore_combat:
-            return                          # Toggle ignorecombat: chart on
-        if fighting:
-            if self._sql_chart_resume_job is not None:
-                self.root.after_cancel(self._sql_chart_resume_job)
-                self._sql_chart_resume_job = None
-            if self._sql_charting and not self._sql_chart_combat_paused:
-                self._sql_chart_combat_paused = True
-                self.write_local("[chart auto-paused - combat; resumes after "
-                                 "the fight]", "#ffaa44")
-                self.sql_set_chart_mode(False, announce=False)
-        elif self._sql_chart_combat_paused:
+        if not fighting and self._sql_chart_combat_paused:
             if self._sql_chart_resume_job is not None:
                 self.root.after_cancel(self._sql_chart_resume_job)
             self._sql_chart_resume_job = self.root.after(
@@ -9816,7 +9995,8 @@ class MudClient:
                             else self.rating_capture(clean)))
                     gagged = swallowed or (
                         (kind == "line") and (self.is_gagged(clean)
-                                              or self.ignore_line(clean)))
+                                              or self.ignore_line(clean)
+                                              or self._goods_swallows(clean)))
                     if not gagged:
                         self.write_spans(
                             highlight_spans(spans, clean, self.highlights)
@@ -9899,6 +10079,7 @@ class MudClient:
                             self._missionlist_scan_line(clean)
                             self._vnlist_scan_line(clean)
                             self._herds_scan_line(clean)
+                            self._goods_scan_line(clean)
                         self._bab_resolve(clean)
                         self._satchel_scan_line(clean)
                         if clean.startswith("-~["):
@@ -10386,6 +10567,15 @@ class MudClient:
             # `isinstance(0, int)` is True - so without this the same junk
             # row gets recreated the moment the mud reports num 0 (dark rooms
             # appear to withhold their id, like Da Void does).
+            #
+            # But we DID move: free-running charting must not credit the next
+            # room to the room before this one (A -n-> dark -n-> B charting
+            # A n B). Forget where we are until a numbered room re-pins it.
+            if self.map_backend == "sqlite" and self._sql_charting \
+                    and self._sql_chart_move is None \
+                    and not (self._explore_on or self._agent_on):
+                self._sql_cur_vnum = None
+                self.__dict__.setdefault("_sql_sent", deque()).clear()
             return
         name = str(data.get("name") or "")
         exits = data.get("exits") or {}
@@ -10411,6 +10601,9 @@ class MudClient:
         self._wilds_area(self.gmcp_room_area)
         self.gmcp_exit_dests = {d: v for d, v in exits.items()
                                 if isinstance(v, int) and v}
+        # The room being left, for _sql_from_exits (destination per exit).
+        self._gmcp_prev_room = getattr(self, "_gmcp_room_exits", None)
+        self._gmcp_room_exits = (num, dict(exits))
 
         if self._room_refresh_info_due:
             # Solicited by #roomrefresh. The chart path rests on "a Room.Info
@@ -14056,112 +14249,378 @@ class MudClient:
 
     # Per mud AND guild, like Track: the rule commands are guild powers,
     # and the character file is shared by 3s/3k and across a Gswap.
+    def _upkeep_key(self):
+        return f"upkeep_{self.mud.lower()}_{self.guild.lower() or 'none'}"
+
     def _panic_key(self):
         return f"panic_{self.mud.lower()}_{self.guild.lower() or 'none'}"
 
-    def cmd_panic(self, arg):
-        """`Panic` lists + shows an example, `Panic remove <vital>
-        [threshold]` removes one, `Panic off` clears all, `Panic <vital> off`
-        clears that vital's rules, `Panic <vital> [<|>]<n>[%]
-        <cmd>[/<cmd>...] [combat|always]` adds a rule."""
+    def _load_upkeep_panic(self):
+        """Upkeep = a list of per-vital rules; Panic = {triggers, cmd}.
+        Before the split, Panic's key held the Upkeep list: a list there
+        moves to Upkeep unchanged (still firing as before), once."""
+        old = self.setting(self._panic_key())
+        if isinstance(old, list):
+            up = list(self.setting(self._upkeep_key(), []) or []) + old
+            self.set_setting(self._upkeep_key(), up)
+            self.set_setting(self._panic_key(), {})
+            old = {}
+        self.upkeep_rules = list(self.setting(self._upkeep_key(), [])
+                                 or [])
+        old = old if isinstance(old, dict) else {}
+        self.panic = {"triggers": list(old.get("triggers") or []),
+                      "cmd": str(old.get("cmd") or ""),
+                      "reverse": bool(old.get("reverse"))}
+
+    def _vital_bar(self, vital):
+        """The guild bar spec for a rule's cur key ('gp1' -> Druid Will)."""
+        return vital_names(self.vitals_cfg).get(vital) or {}
+
+    def _vital_name(self, vital):
+        """A rule's vital as the guild calls it: 'will', 'seid', 'hp'."""
+        label = str(self._vital_bar(vital).get("label") or vital).lower()
+        return label if " " not in label else vital
+
+    def _rule_text(self, rule):
+        return rule_label(rule, self._vital_name(rule["vital"]))
+
+    def _rule_due(self, rule):
+        return upkeep_due(rule, self.vitals, self.vitals_max,
+                          self._vital_bar(rule["vital"]).get("max"))
+
+    def _check_vital_rule(self, rule, tag):
+        """Refuse a rule the client can't watch yet; True when it can."""
+        if self.vitals.get(rule["vital"]) is None:
+            self.write_local(f"[{tag}] no {self._vital_name(rule['vital'])}"
+                             " reading yet - not added", "#cc6666")
+            return False
+        if rule["pct"] and not (
+                self.vitals.get(self._vital_bar(rule["vital"]).get("max")
+                                or rule["vital"] + "max")
+                or self.vitals_max.get(rule["vital"])):
+            self.write_local(f"[{tag}] {self._vital_name(rule['vital'])} "
+                             "max not known yet - use a number, or retry "
+                             "once it shows", "#cc6666")
+            return False
+        return True
+
+    def cmd_upkeep(self, arg):
+        """`Upkeep` lists + shows an example, `Upkeep remove <vital>
+        [threshold]` removes one, `Upkeep off` clears all, `Upkeep <vital>
+        off` clears that vital's rules, `Upkeep <vital> [<|>]<n>[%]
+        <cmd>[/<cmd>...] [combat|always]` adds a rule. <vital> is hp/sp/
+        gp1/gp2 or the guild's own bar name (seid, will, consecration)."""
         words = arg.split()
+        names = vital_names(self.vitals_cfg)
         if not words:
-            if not self.panic_rules:
-                self.write_local("[panic] no rules", "#8899aa")
-            for r in self.panic_rules:
-                self.write_local("[panic] %s -> %s (%s)" % (
-                    panic_label(r), r["cmd"], r.get("when", "combat")),
+            if not self.upkeep_rules:
+                self.write_local("[upkeep] no rules", "#8899aa")
+            for r in self.upkeep_rules:
+                self.write_local("[upkeep] %s -> %s (%s)" % (
+                    self._rule_text(r), r["cmd"], r.get("when", "always")),
                     "#8899aa")
             self.write_local(
-                "[panic] e.g. Panic hp 99% rejuvenate  |  Panic gp1 >80% "
-                "meditate always  |  Panic sp 300 a/(b c)  |  "
-                "Panic remove hp [99%]", "#8899aa")
+                "[upkeep] e.g. Upkeep hp 99% rejuvenate  |  Upkeep gp1 >80% "
+                "meditate combat  |  Upkeep sp 300 a/(b c)  |  "
+                "Upkeep remove hp [99%]", "#8899aa")
+            self._say_vital_names("upkeep")
             return
         if words[0].lower() == "remove":
-            self._panic_remove(words[1:])
+            kept = self._rule_remove(self.upkeep_rules, words[1:], "upkeep")
+            if kept is not None:
+                self.upkeep_rules = kept
+                self.set_setting(self._upkeep_key(), kept)
             return
         if words == ["off"] or (len(words) == 2 and words[1] == "off"):
-            v = words[0].lower() if len(words) == 2 else None
-            self.panic_rules = [r for r in self.panic_rules
-                                if v is not None and r["vital"] != v]
-            self.set_setting(self._panic_key(), self.panic_rules)
-            self.write_local("[panic] %s rules cleared" % (v or "all"),
-                             "#66cc66")
+            v = None
+            if len(words) == 2:
+                if words[0].lower() not in names:
+                    self._say_vital_names("upkeep", "#cc6666")
+                    return
+                v = names[words[0].lower()]["cur"].lower()
+            self.upkeep_rules = [r for r in self.upkeep_rules
+                                 if v is not None and r["vital"] != v]
+            self.set_setting(self._upkeep_key(), self.upkeep_rules)
+            self.write_local("[upkeep] %s rules cleared" % (
+                words[0].lower() if v else "all"), "#66cc66")
             return
         try:
-            rule = parse_panic(arg)
+            rule = parse_upkeep(arg, names)
         except ValueError as e:
-            self.write_local(f"[panic] {e}. Usage: Panic hp 99% rejuvenate"
-                             " | Panic gp1 >80% meditate", "#cc6666")
+            self.write_local(f"[upkeep] {e}. Usage: Upkeep hp 99% rejuvenate"
+                             " | Upkeep gp1 >80% meditate", "#cc6666")
             return
-        if self.vitals.get(rule["vital"]) is None:
-            self.write_local(f"[panic] no {rule['vital']} reading yet - "
-                             "rule not added", "#cc6666")
+        if not self._check_vital_rule(rule, "upkeep"):
             return
-        if rule["pct"] and not _panic_max(rule["vital"], self.vitals,
-                                          self.vitals_max):
-            self.write_local(f"[panic] {rule['vital']} max not known yet - "
-                             "use a number, or retry once it shows",
-                             "#cc6666")
-            return
-        self.panic_rules.append(rule)
-        self.set_setting(self._panic_key(), self.panic_rules)
-        self.write_local("[panic] added: %s -> %s (%s)" % (
-            panic_label(rule), rule["cmd"], rule["when"]), "#66cc66")
+        self.upkeep_rules.append(rule)
+        self.set_setting(self._upkeep_key(), self.upkeep_rules)
+        self.write_local("[upkeep] added: %s -> %s (%s)" % (
+            self._rule_text(rule), rule["cmd"], rule["when"]), "#66cc66")
 
-    def _panic_remove(self, words):
+    def _say_vital_names(self, tag, color="#8899aa"):
+        bars = [str(b.get("label") or b["cur"]).lower()
+                for b in self.vitals_cfg
+                if not b.get("enemy") and b.get("cur")]
+        self.write_local(f"[{tag}] vitals: " + " ".join(bars)
+                         + " (or hp/sp/gp1/gp2)", color)
+
+    def _rule_remove(self, rules, words, tag):
         """`remove hp` takes hp's only rule; with several, a threshold
         (`remove hp 99%`, `remove gp1 >80%`) picks one. No sign matches
-        either direction."""
+        either direction. Returns the kept rules, or None if nothing
+        changed."""
+        cap = tag.capitalize()
         if not words or len(words) > 2:
-            self.write_local("[panic] usage: Panic remove hp [99%]",
+            self.write_local(f"[{tag}] usage: {cap} remove hp [99%]",
                              "#cc6666")
-            return
-        v = words[0].lower()
-        hits = [r for r in self.panic_rules if r["vital"] == v]
+            return None
+        names = vital_names(self.vitals_cfg)
+        typed = words[0].lower()
+        v = names[typed]["cur"].lower() if typed in names else typed
+        hits = [r for r in rules if r["vital"] == v]
         if len(words) == 2:
             t = words[1]
             op = t[0] if t[:1] in ("<", ">") else None
-            m = _PANIC_NUM_RE.match(t[1:] if op else t)
+            m = _THRESH_RE.match(t[1:] if op else t)
             if not m:
-                self.write_local(f"[panic] bad threshold '{t}'", "#cc6666")
-                return
+                self.write_local(f"[{tag}] bad threshold '{t}'", "#cc6666")
+                return None
             val, pct = float(m.group(1)), bool(m.group(2))
             hits = [r for r in hits if r["value"] == val and r["pct"] == pct
                     and (op is None or r["op"] == op)]
         if not hits:
-            self.write_local("[panic] no matching %s rule" % v, "#cc6666")
-            return
-        if len({panic_label(r) for r in hits}) > 1:
-            self.write_local("[panic] %d %s rules - say which: %s" % (
-                len(hits), v, ", ".join("Panic remove " + panic_label(r)
-                                        for r in hits)), "#cc6666")
-            return
-        self.panic_rules = [r for r in self.panic_rules if r not in hits]
-        self.set_setting(self._panic_key(), self.panic_rules)
+            self.write_local(f"[{tag}] no matching {typed} rule", "#cc6666")
+            return None
+        if len({rule_label(r) for r in hits}) > 1:
+            self.write_local("[%s] %d %s rules - say which: %s" % (
+                tag, len(hits), typed, ", ".join(
+                    f"{cap} remove " + self._rule_text(r) for r in hits)),
+                "#cc6666")
+            return None
         for r in hits:
-            self.write_local("[panic] removed: %s -> %s" % (
-                panic_label(r), r["cmd"]), "#66cc66")
+            self.write_local("[%s] removed: %s%s" % (
+                tag, self._rule_text(r),
+                " -> " + r["cmd"] if r.get("cmd") else ""), "#66cc66")
+        return [r for r in rules if r not in hits]
 
-    def _panic_check(self, now=None):
+    def cmd_panic(self, arg):
+        """`Panic <vital> [<|>]<n>[%]` adds a trigger, `Panic <command>`
+        sets the ONE escape every trigger sends (a/(b c) chains work),
+        `Panic` lists, `Panic remove <vital> [threshold]`, `Panic <vital>
+        off`, `Panic off` clears triggers and escape. Combat only."""
+        words = arg.split()
+        names = vital_names(self.vitals_cfg)
+        p = self.panic
+        if not words:
+            if not p["triggers"]:
+                self.write_local("[panic] no triggers", "#8899aa")
+            for t in p["triggers"]:
+                self.write_local("[panic] trigger: " + self._rule_text(t),
+                                 "#8899aa")
+            self.write_local("[panic] escape: " + (p["cmd"] or "NOT SET"),
+                             "#8899aa" if p["cmd"] or p.get("reverse")
+                             else "#cc6666")
+            if p.get("reverse"):
+                self.write_local(
+                    "[panic] reverse: ON - each fight's escape is the way "
+                    "back (this fight: %s)" % (
+                        getattr(self, "_panic_live", "") or "none found"),
+                    "#8899aa")
+            self.write_local(
+                "[panic] e.g. Panic sp 300  |  Panic gp2 <10%  |  Panic "
+                "consecration >90%  |  Panic out  |  Panic reverse [off]  |"
+                "  Panic remove sp",
+                "#8899aa")
+            self._say_vital_names("panic")
+            return
+        w0 = words[0].lower()
+        if w0 == "remove":
+            kept = self._rule_remove(p["triggers"], words[1:], "panic")
+            if kept is not None:
+                p["triggers"] = kept
+                self.set_setting(self._panic_key(), dict(p))
+            return
+        if words == ["off"]:
+            self.panic = {"triggers": [], "cmd": "", "reverse": False}
+            self.set_setting(self._panic_key(), dict(self.panic))
+            self.write_local("[panic] triggers, escape and reverse cleared",
+                             "#66cc66")
+            return
+        if w0 == "reverse" and words[1:] in ([], ["on"], ["off"]):
+            p["reverse"] = words[1:] != ["off"]
+            self.set_setting(self._panic_key(), dict(p))
+            self.write_local(
+                "[panic] reverse %s" % (
+                    "ON: at the start of each fight the escape becomes the "
+                    "way back to the room you came from (fallback: %s)"
+                    % (p["cmd"] or "none") if p["reverse"] else "off"),
+                "#66cc66")
+            return
+        if w0 in names and len(words) == 2 and words[1] == "off":
+            v = names[w0]["cur"].lower()
+            p["triggers"] = [t for t in p["triggers"] if t["vital"] != v]
+            self.set_setting(self._panic_key(), dict(p))
+            self.write_local(f"[panic] {w0} triggers cleared", "#66cc66")
+            return
+        if w0 in names:
+            try:
+                trig = parse_trigger(arg, names)
+            except ValueError as e:
+                self.write_local(f"[panic] {e}. Usage: Panic sp 300 | "
+                                 "Panic out", "#cc6666")
+                return
+            if not self._check_vital_rule(trig, "panic"):
+                return
+            p["triggers"].append(trig)
+            self.set_setting(self._panic_key(), dict(p))
+            self.write_local("[panic] added trigger: %s -> %s" % (
+                self._rule_text(trig), p["cmd"] or "NO ESCAPE SET"),
+                "#66cc66")
+            if not p["cmd"]:
+                self.write_local("[panic] set the escape: Panic <command>"
+                                 " (e.g. Panic out)", "#cc6666")
+            return
+        cmd = arg.strip()
+        if not all(upkeep_cmds({"cmd": cmd})):
+            self.write_local("[panic] empty command between the /s",
+                             "#cc6666")
+            return
+        p["cmd"] = cmd
+        self.set_setting(self._panic_key(), dict(p))
+        self.write_local("[panic] escape set: %s (%d trigger%s)" % (
+            cmd, len(p["triggers"]), "" if len(p["triggers"]) == 1 else "s"),
+            "#66cc66")
+
+    def _vital_rules_check(self, now=None):
         """Runs on every vitals update and on the 1s tick, so a rule reacts
-        to whichever vitals source arrives first; each rule sends at most
-        once a second. Not manual: deadman still blocks it."""
-        rules = getattr(self, "panic_rules", None)
-        if not rules or not (self.conn and self.conn.alive):
+        to whichever vitals source arrives first. Panic before Upkeep: the
+        escape goes out first. Not manual: deadman still blocks both."""
+        if not (self.conn and self.conn.alive):
             return
         now = time.time() if now is None else now
-        last = self.__dict__.setdefault("_panic_last", {})
-        for r in rules:
+        self._panic_fire(now)
+        self._upkeep_fire(now)
+
+    def _upkeep_fire(self, now):
+        """A rule sends the moment a NEW reading of its vital is past the
+        threshold (this runs on every hpbar redraw), and re-sends once a
+        second while the reading sits unchanged - other packets redraw the
+        bar too and must not spam it. Anytime unless the rule says
+        'combat'; never in a death room (dead, nothing to heal)."""
+        if self.room_vnum is not None and \
+                self.room_vnum in (self.setting("death_rooms", []) or []):
+            return
+        # Not "_upkeep_last": a #hotswap'd session holds bare times there.
+        last = self.__dict__.setdefault("_upkeep_sent", {})
+        for r in getattr(self, "upkeep_rules", None) or ():
             key = (r["vital"], r["op"], r["value"], r["pct"], r["cmd"])
-            if now - last.get(key, 0) < 1.0:
+            t, seen = last.get(key, (0, None))
+            reading = self.vitals.get(r["vital"])
+            if now - t < 1.0 and reading == seen:
                 continue
-            if r.get("when", "combat") == "combat" and not self.in_combat:
+            if r.get("when", "always") == "combat" and not self.in_combat:
                 continue
-            if panic_due(r, self.vitals, self.vitals_max):
-                last[key] = now
-                for cmd in panic_cmds(r):
-                    self.send_line(cmd)
+            if self._rule_due(r):
+                last[key] = (now, reading)
+                for cmd in upkeep_cmds(r):
+                    # Ungated: the charting gate holds through a fight and
+                    # then drips its queue out, so a queued heal arrives
+                    # long after it mattered (live 2026-12-19).
+                    self.send_line(cmd, gated=False)
+
+    def _panic_fire(self, now):
+        """In combat, while ANY trigger is past its threshold, send the one
+        escape at most once a second. The first send of an episode stops
+        every automation (a bot would walk back in), prints a red line and
+        chimes. After that it only resends when a combat round lands AFTER
+        the last send (the escape failed, or the mob followed): off GMCP
+        the combat flag lingers ~6s after you leave, and a blind repeat of
+        `west` would walk you through rooms. No room check - 3k may have no
+        vnum. The episode ends when no trigger is due or combat ends."""
+        st = self.__dict__.setdefault("_panic_state", {})
+        trig = (getattr(self, "panic", None) or {}).get("triggers") or ()
+        due = [t for t in trig if self._rule_due(t)] \
+            if self.in_combat else []
+        if not due:
+            st.clear()
+            return
+        if st:
+            if now - st["last"] < 1.0 or \
+                    getattr(self, "_last_damage_t", 0.0) <= st["last"]:
+                return
+        else:
+            self._stop_all_automation("panic")
+            t = due[0]
+            self.write_local("[PANIC] %s %g %s%g%s -> %s" % (
+                self._vital_name(t["vital"]), self.vitals.get(t["vital"]),
+                t["op"], t["value"], "%" if t["pct"] else "",
+                self._panic_escape() or "NO ESCAPE SET (Panic <command>)"),
+                "#ff4444")
+            play_sound("beep")
+        st["last"] = now
+        esc = self._panic_escape()
+        for cmd in upkeep_cmds({"cmd": esc}) if esc else ():
+            self.send_line(cmd, gated=False)    # see _upkeep_fire
+
+    def _panic_escape(self):
+        """This fight's reverse escape when Panic reverse found one, else
+        the fixed `Panic <command>`."""
+        live = getattr(self, "_panic_live", "")
+        p = getattr(self, "panic", None) or {}
+        return live if p.get("reverse") and live else p.get("cmd", "")
+
+    def _note_exit_taken(self, cmd):
+        """Called on every send: a command naming an exit of the room being
+        left is a move - remember the exit and that room for Panic
+        reverse. Anything else (k guard, glance) leaves it alone."""
+        c = cmd.strip().lower()
+        if c and c in [str(e).lower() for e in (self.exits or ())]:
+            self._exit_taken = c
+            self._exit_from = self.room_vnum
+
+    def _way_back(self):
+        """(commands, why) to get back where the last move came from, or
+        (None, None). Numbered rooms (3s): the map's exit to that room
+        (with its setup command, e.g. open door), else Room.Info's exit
+        whose destination it is. Same number or none (Sea of Chaos, dark
+        rooms, 3k): the reverse of the exit taken if this room has it,
+        else the first exit listed."""
+        cur = self.room_vnum
+        frm = getattr(self, "_exit_from", None)
+        if cur is not None and frm is not None and cur != frm:
+            e = self.mapdb.exit_to(cur, frm) if self.mapdb is not None \
+                else None
+            if e is not None and not e["wait_seconds"]:
+                return self._edge_cmds(e), "back to %s" % frm
+            for d, v in (getattr(self, "gmcp_exit_dests", None)
+                         or {}).items():
+                if v == frm:
+                    return [d], "back to %s" % frm
+        exits = [str(e) for e in (self.exits or ())]
+        last = getattr(self, "_exit_taken", None)
+        rev = REVERSE_EXITS.get(last or "")
+        if rev and rev in exits:
+            return [rev], "reverse of %s" % last
+        if exits:
+            return [exits[0]], "an exit here"
+        return None, None
+
+    def _panic_reverse_arm(self):
+        """Start of a fight: with Panic reverse on, set this fight's escape
+        to the way back and say what it is."""
+        self._panic_live = ""
+        p = getattr(self, "panic", None) or {}
+        if not p.get("reverse"):
+            return
+        cmds, why = self._way_back()
+        if cmds:
+            self._panic_live = "/".join(cmds)
+            self.write_local("[panic] escape this fight: %s (%s)" % (
+                self._panic_live, why), "#cc9933")
+        else:
+            self.write_local("[panic] no way back known - escape this "
+                             "fight: %s" % (p.get("cmd") or "NONE"),
+                             "#cc6666")
 
     def cmd_track(self, arg):
         """`Track` lists tracked items; `Track <name> [low]` starts/updates
@@ -15134,6 +15593,170 @@ class MudClient:
             if isinstance(b, list) and len(b) == 3 and                     all(isinstance(x, (int, float)) for x in b):
                 self._vtrade_bands[g] = tuple(b)
 
+    # ---- Goods button: fresh prices from `vtrade goods`, best sells ----
+    # The mud stopped sending Guild.TradeGoods (none since 2026-11-15), so
+    # TGOODS is rebuilt from the 14 `vtrade goods <city>` tables, pulled
+    # fresh every time and hidden. It is replaced wholesale, never merged:
+    # an old price is worse than none.
+    GOODS_PULL_MS = 8000        # the whole pull, at most
+    GOODS_IDLE_MS = 2500        # quiet after the last table line
+
+    def cmd_goods(self, _arg=""):
+        """The Goods button: read every hold's prices (and the bands, off
+        `vtrade prices`), then open the best-sells popup."""
+        if self.guild.lower() != "vikings":
+            self.write_local("[goods] only available on a Viking.",
+                             "#cc9933")
+            return
+        self._goods_pulling = True
+        self._goods_hold = None
+        self._goods_done = set()
+        self._goods_pulled = {}
+        self._goods_timer_restart(self.GOODS_PULL_MS)
+        self.write_local(f"[goods] reading prices from all "
+                         f"{len(viking.HOLD_CITIES)} settlements...",
+                         "#55aacc")
+        echo, self.echo_on = self.echo_on, False
+        try:
+            self.send_line("vtrade prices", gated=False)
+            for city in viking.HOLD_CITIES.values():
+                self.send_line(f"vtrade goods {viking.city_word(city)}",
+                               gated=False)
+        finally:
+            self.echo_on = echo
+
+    def _goods_timer_restart(self, ms):
+        job = getattr(self, "_goods_job", None)
+        if job is not None:
+            self.root.after_cancel(job)
+        self._goods_job = self.root.after(ms, self._goods_finish)
+
+    def _goods_swallows(self, clean):
+        """A table line while the Goods pull runs: hidden, not shown."""
+        return self._goods_pulling and clean.startswith("-~*")
+
+    def _goods_scan_line(self, clean):
+        if not self._goods_swallows(clean):
+            return
+        hid = viking.goods_header_hold(clean)
+        if hid is not None:
+            self._goods_hold = hid
+        hid = self._goods_hold
+        if hid is None:
+            return
+        row = viking.parse_goods_row(clean)
+        if row:
+            self._goods_pulled.setdefault(hid, {})[row[0]] = row[1:]
+        elif viking.GOODS_FOOTER in clean:
+            self._goods_done.add(hid)
+            self._goods_hold = None
+            if len(self._goods_done) == len(viking.HOLD_CITIES):
+                self._goods_finish()
+                return
+        self._goods_timer_restart(self.GOODS_IDLE_MS)
+
+    def _goods_finish(self):
+        if not self._goods_pulling:
+            return
+        self._goods_pulling = False
+        job, self._goods_job = getattr(self, "_goods_job", None), None
+        if job is not None:
+            self.root.after_cancel(job)
+        tgoods = viking.goods_tgoods(self._goods_pulled)
+        self.viking_state["TGOODS"] = tgoods
+        if self.viking_win is not None and self.viking_win.winfo_exists():
+            self.viking_win.update_state(self.viking_state,
+                                         {"TGOODS": tgoods})
+        if not self._goods_pulled:
+            self.write_local("[goods] no market prices came back from "
+                             "`vtrade goods` - nothing to show.", "#cc6666")
+            return
+        self._goods_popup()
+
+    def _goods_popup(self):
+        """Best sells off the fresh prices (viking.popup_sections, the
+        same sections as the Goods tab's All view).
+        Deals, Not optimal and Best at Midgard rows are buttons that
+        dispatch the cart and close the popup; Holding back is shown for
+        reference."""
+        old = getattr(self, "_goods_win", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+        sell_pct = self.setting("trade_sell_pct") or viking.SELL_PCT_MAX
+        band_pct = self.setting("trade_band_pct") or viking.SELL_BAND_PCT
+        sec = viking.popup_sections(
+            self.viking_state, self._vtrade_bands,
+            self.setting("trade_hold_goods") or viking.DEFAULT_HOLD_GOODS,
+            sell_pct, band_pct,
+            self.setting("trade_midgard_margin")
+            or viking.MIDGARD_MARGIN_PCT)
+        bg = "#0c0c12"
+        win = tk.Toplevel(self.root)
+        win.title("Goods")
+        win.configure(bg=bg)
+        self._track_popup(win, "goods")
+        self._goods_win = win
+
+        def label(text, fg, bold=False):
+            tk.Label(win, text=text, bg=bg, fg=fg, anchor="w",
+                     justify="left",
+                     font=self.small_bold if bold else self.small_font
+                     ).pack(fill="x", padx=8)
+
+        def send(cmd):
+            # a click is the player at the keyboard: reset/release deadman
+            # the same way Enter does (on_enter).
+            self.last_manual = time.time()
+            if self.deadman_tripped:
+                self.deadman_tripped = False
+                self.write_local("*** Deadman released ***", "#66cc66")
+            self.send_line(cmd, manual=True)
+            win.destroy()
+
+        def rows(title, note, items, act):
+            label(title + note, "#d79030", bold=True)
+            if not items:
+                label("  Nothing.", "#888899")
+            for r in items:
+                text = viking.goods_popup_label(r)
+                if act:
+                    btn = tk.Button(win, text=text, anchor="w",
+                                    font=self.small_font, bg="#222236",
+                                    fg="#cccccc", relief="flat")
+                    btn.configure(command=lambda c=viking.dispatch_command(r):
+                                  send(c))
+                    btn.pack(fill="x", padx=8, pady=1)
+                else:
+                    label("  " + text, "#cccccc")
+                if r.get("reason") or r.get("alt"):
+                    label("      " + (r.get("reason") or
+                                      f"for standing - {r['alt'][0]} pays "
+                                      f"{r['alt'][1] - r['daler']:,} more"),
+                          "#888899")
+
+        deals = sec["deals"]
+        label(f"Best sells   {sum(r['daler'] for r in deals):,} daler on "
+              f"the table   ({len(self._goods_pulled)}/"
+              f"{len(viking.HOLD_CITIES)} holds priced, sales of "
+              f"{viking.POPUP_MIN_DALER:,}+ daler only)", "#cccccc", True)
+        if not self._vtrade_bands:
+            label("Bands unknown - nothing qualifies as a deal",
+                  "#cc9933")
+        rows("Deals", f"   (>={sell_pct}% of max, band >={band_pct}%)",
+             deals, True)
+        if sec["not_optimal"]:
+            rows("Not optimal", "   (sells, but misses a Deal rule)",
+                 sec["not_optimal"], True)
+        if sec["standing"]:
+            note = viking.standing_note(self.viking_state,
+                                        viking.STANDING_HOLD)
+            rows(f"Best at {viking.HOLD_NAMES[viking.STANDING_HOLD]}",
+                 "   for standing" + (f" · {note}" if note else ""),
+                 sec["standing"], True)
+        if sec["held"]:
+            rows("Holding back", "   (setting: trade_hold_goods)",
+                 sec["held"], False)
+
     def _missionlist_read_stock(self):
         """Step 2 of Missionlist: read the warehouse via `vtrade stock`."""
         self._vtradestock_capture = True
@@ -15704,6 +16327,16 @@ class MudClient:
                           {"reminders": [], "next_id": 1})
         self._reminders_mtime = None       # our own write; re-read next tick
 
+    def _reminders_set_cache(self, rems):
+        """Adopt a fresh reminder list. The tick only redraws the pane while
+        the list is non-empty, so the change TO empty (cleared on another
+        client, or the last expired one purged) must redraw here or the old
+        line stays on screen indefinitely."""
+        was = bool(self._reminders_cache)
+        self._reminders_cache = rems
+        if was and not rems:
+            self.update_info()
+
     def _poll_reminders(self, now):
         try:
             mtime = os.path.getmtime(paths.REMINDERS_FILE)
@@ -15721,7 +16354,7 @@ class MudClient:
                 paths.REMINDERS_FILE, {"reminders": [], "next_id": 1})
             if err:
                 return                          # leave a hand-edit alone
-            self._reminders_cache = data.get("reminders", [])
+            self._reminders_set_cache(data.get("reminders", []))
             self._reminders_mtime = mtime
         # An expired entry satisfies `due <= now` for the whole hour it is
         # retained, so it must be excluded here or the claim pass - and its
@@ -15773,7 +16406,7 @@ class MudClient:
         data, err = paths.load_json(
             paths.REMINDERS_FILE, {"reminders": [], "next_id": 1})
         if not err:
-            self._reminders_cache = data.get("reminders", [])
+            self._reminders_set_cache(data.get("reminders", []))
         try:
             self._reminders_mtime = os.path.getmtime(paths.REMINDERS_FILE)
         except OSError:
@@ -15859,6 +16492,9 @@ class MudClient:
         ("_viking_campaign", dict), ("_campaign_due", lambda: None),
         ("_viking_gmcp_window", dict),
         ("_bands_lines", lambda: None), ("_vtrade_bands", dict),
+        ("_goods_pulling", lambda: False), ("_goods_hold", lambda: None),
+        ("_goods_done", set), ("_goods_pulled", dict),
+        ("_goods_job", lambda: None), ("_goods_win", lambda: None),
         ("_settler_line", lambda: None),
         ("_ships_at", lambda: None), ("_raid_line", lambda: None),
         ("_cube_on", lambda: False), ("_cube_job", lambda: None),
@@ -16021,7 +16657,9 @@ class MudClient:
                 text=f"DM {self.fmt_mmss(dm_limit - manual_idle)}",
                 fg="#66cc66")
         self._poll_reminders(now)
-        self._panic_check(now)
+        self._vital_rules_check(now)
+        if self.map_backend == "sqlite":
+            self._sql_stale_move_check(now)
         self._touch_last_seen(now)
         self._cart_tick(now)
         self._craft_tick()
@@ -16196,7 +16834,7 @@ class MudClient:
         "Vskills", "Missionlist", "VNlist",
         "Chaossea", "Pouchtrim", "Cube", "Satchel",
         "Herds", "Craft", "Wilds", "Find", "Battle", "Highlight",
-        "Toguild", "toguild", "Consecrate", "Panic")
+        "Toguild", "toguild", "Consecrate", "Panic", "Upkeep")
 
     # ------------------------------------------------ smart dictionary
     def _vocab_path(self):
@@ -16509,6 +17147,13 @@ class MudClient:
         # off the next room packet and the audit pass catches a mischart.
         if manual and (self._explore_on or self._agent_on):
             gated = False
+        # Free-running charting (2026-12-19): only Explore and the Agent
+        # still pace through the gate. Everything else goes out NOW and the
+        # move is worked out when its room packet lands (_sql_attribute) -
+        # the gate held typed commands in fights ("I can't have the client
+        # absorbing my typed commands in a fight").
+        if not (self._explore_on or self._agent_on):
+            gated = False
         if gated and self.map_backend == "sqlite" and self._sql_charting:
             self._sql_chart_dbg(f"buffered '{cmd.strip()}' "
                                 f"(queue now {len(self._sql_chart_buf) + 1}, "
@@ -16516,12 +17161,6 @@ class MudClient:
             self._sql_chart_buf.append((cmd, manual))
             self._sql_pump()
             return
-        if self.map_backend == "sqlite" and self._sql_charting:
-            # charting on but this send bypassed the gate (gated=False, or a
-            # reactive path) - it will NOT chart an edge. Visible so a move
-            # that silently skips the gate is obvious.
-            self._sql_chart_dbg(f"BYPASS gate (ungated) '{cmd.strip()}' "
-                                "- no edge will be charted")
         self._raw_send(cmd, manual)
 
     def _raw_send(self, cmd, manual=False):
@@ -16540,6 +17179,12 @@ class MudClient:
                     "bot_refresh_command", "glance")).strip().lower():
                 self._glance_due = time.time()
             self._last_move = cmd.strip()
+            self._note_exit_taken(cmd)
+            # Every command that reaches the mud, whatever path sent it
+            # (the deadman walk-home calls _raw_send directly), so a room
+            # packet can be matched to the move behind it (_sql_attribute).
+            if self.map_backend == "sqlite" and self._sql_charting:
+                self._sql_note_sent(cmd)
             self.last_sent = time.time()
             self._wilds_on_send(cmd)
             self._field_on_send(cmd)
@@ -16910,8 +17555,18 @@ class MudClient:
         of a burst's moves landed, so the cell is dropped rather than
         corrected: `Go` then waits for the MUD's own position, which is the
         behaviour this feature exists to skip but is never wrong."""
-        if self._viking_last_cell and self.REFUSED_MOVE_RE.match(clean):
-            self._viking_last_cell = None
+        if not self.REFUSED_MOVE_RE.match(clean):
+            return
+        self._viking_last_cell = None
+        # ...and it was not the move a later room packet should be
+        # credited to (free-running charting, _sql_attribute).
+        word = clean[len("You cannot go "):-1].lower()
+        d = SHORT_DIRS.get(word, word)
+        q = self.__dict__.get("_sql_sent")
+        for i, (c, _t) in enumerate(q or ()):
+            if c == d:
+                del q[i]
+                break
 
     def track_combat_line(self, clean):
         self.note_corpse_line(clean)
@@ -19043,6 +19698,8 @@ class MudClient:
             self.cmd_consecrate(arg)
         elif name == "panic":
             self.cmd_panic(arg)
+        elif name == "upkeep":
+            self.cmd_upkeep(arg)
         elif name == "herds":
             self.cmd_herds(arg)
         elif name == "craft":
@@ -19537,12 +20194,16 @@ Capitalised words (Bot, Go, Map*...) work without '#'; lowercase goes to the MUD
   #stop                               kill switch for Bot/Hunt/Fence/Run/Explore/Chart/Agent/macros (not Chaossea)
   Esc                                 panic key: unfreeze output, else stop automation, else clear input
   #deadman <minutes|off>              idle cutoff: stop automation after N minutes without input
-  Panic hp 99% rejuvenate             send a command each second hp is under 99% (sp 300 = flat number)
-  Panic gp1 >80% meditate             ... or while a vital is OVER a threshold (hp/sp/gp1/gp2)
-  Panic gp2 <1000 a/(b c)/d always    several commands split by /; only in combat unless 'always'
-  Panic                               list rules + a syntax example
-  Panic remove hp [99%]               remove hp's rule (threshold picks one of several)
-  Panic off | Panic hp off            clear all / clear one vital (lowercase panic goes to the mud)
+  Upkeep hp 99% rejuvenate            send a command on each new hp reading under 99% (sp 300 = flat number)
+  Upkeep gp1 >80% meditate            ... or while a vital is OVER a threshold
+  Upkeep gp2 <1000 a/(b c)/d combat   several commands split by /; anytime (not in a death room) unless 'combat'
+  Upkeep | Upkeep remove hp [99%]     list rules / remove hp's rule (threshold picks one of several)
+  Upkeep off | Upkeep hp off          clear all / clear one vital
+  Panic sp 300 | Panic rad >90%       panic trigger: below (or > above) a number or %, combat only
+  Panic out                           the ONE escape every trigger sends; stops bots, red line + chime
+  Panic reverse [off]                 each fight's escape = the way back to the room you came from (Panic <cmd> = fallback)
+  Panic | Panic remove sp | off       list / remove a trigger / clear all (lowercase panic goes to the mud)
+                                      vitals: hp/sp/gp1/gp2 or the guild's bar names (seid, vig, will...)
   Bot                                 roam this area, fighting aggro mobs as they engage
   Bot mapless                         same, by direction only (zones that can't be charted)
   Hunt                                roam this area and actively attack every mob
